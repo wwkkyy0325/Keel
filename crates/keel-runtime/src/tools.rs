@@ -1069,17 +1069,18 @@ impl Tool for CodeSearchTool {
         let glob = glob.map(str::to_owned);
         let cancel = ctx.cancel.clone();
         let search = tokio::task::spawn_blocking(move || {
-            let mut matches: Vec<SearchMatch> = Vec::new();
-            let mut truncated = false;
-            let mut cancelled = false;
-            let mut skipped: Vec<String> = Vec::new();
-            walk_workspace(&root, |entry_path| {
+            let matches = std::sync::Mutex::new(Vec::<SearchMatch>::new());
+            let skipped = std::sync::Mutex::new(Vec::<String>::new());
+            let scanned = std::sync::atomic::AtomicUsize::new(0);
+            let truncated = std::sync::atomic::AtomicBool::new(false);
+            let cancelled = std::sync::atomic::AtomicBool::new(false);
+            walk_workspace_parallel(&root, &|entry_path: &Path| {
                 if cancel.is_cancelled() {
-                    cancelled = true;
+                    cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
-                if matches.len() >= limit {
-                    truncated = true;
+                if scanned.load(std::sync::atomic::Ordering::Relaxed) >= limit {
+                    truncated.store(true, std::sync::atomic::Ordering::Relaxed);
                     return false;
                 }
                 let relative = entry_path
@@ -1094,7 +1095,9 @@ impl Tool for CodeSearchTool {
                     return true;
                 };
                 if metadata.len() > MAX_SEARCH_FILE_BYTES {
-                    skipped.push(display_relative(relative).to_owned());
+                    if let Ok(mut skipped) = skipped.lock() {
+                        skipped.push(display_relative(relative).to_owned());
+                    }
                     return true;
                 }
                 let Ok(bytes) = std::fs::read(entry_path) else {
@@ -1107,9 +1110,11 @@ impl Tool for CodeSearchTool {
                     return true;
                 }
                 let lines: Vec<&str> = text.lines().collect();
+                let mut found: Vec<SearchMatch> = Vec::new();
                 for (index, line) in lines.iter().enumerate() {
-                    if matches.len() >= limit {
-                        truncated = true;
+                    let taken = scanned.load(std::sync::atomic::Ordering::Relaxed);
+                    if taken + found.len() >= limit {
+                        truncated.store(true, std::sync::atomic::Ordering::Relaxed);
                         break;
                     }
                     let matched = match &pattern {
@@ -1150,7 +1155,7 @@ impl Tool for CodeSearchTool {
                                 })
                                 .collect()
                         };
-                        matches.push(SearchMatch {
+                        found.push(SearchMatch {
                             path: display_relative(relative).to_owned(),
                             line: index + 1,
                             text,
@@ -1159,9 +1164,30 @@ impl Tool for CodeSearchTool {
                         });
                     }
                 }
-                !truncated
+                if !found.is_empty() {
+                    scanned.fetch_add(found.len(), std::sync::atomic::Ordering::Relaxed);
+                    if let Ok(mut matches) = matches.lock() {
+                        matches.extend(found);
+                    }
+                }
+                true
             });
-            (matches, truncated, cancelled, skipped)
+            // Threads finish in any order, so the caller sorts by path and
+            // line before rendering; the skip list is sorted to stay stable.
+            let matches = matches
+                .into_inner()
+                .unwrap_or_else(|error| error.into_inner());
+            let mut skipped = skipped
+                .into_inner()
+                .unwrap_or_else(|error| error.into_inner());
+            skipped.sort();
+            skipped.dedup();
+            (
+                matches,
+                truncated.load(std::sync::atomic::Ordering::Relaxed),
+                cancelled.load(std::sync::atomic::Ordering::Relaxed),
+                skipped,
+            )
         })
         .await;
         let (mut matches, truncated, cancelled, skipped) = match search {
@@ -1179,6 +1205,10 @@ impl Tool for CodeSearchTool {
         }
 
         matches.sort_by(|left, right| left.path.cmp(&right.path).then(left.line.cmp(&right.line)));
+        // Parallel visitors can each overshoot the cap by one file; trimming
+        // after the sort keeps the reported count exact and the order stable.
+        let truncated = truncated || matches.len() > limit;
+        matches.truncate(limit);
         let mut output_truncated = false;
         let mut output = if context == 0 {
             matches
@@ -1447,15 +1477,11 @@ fn is_skipped_directory(path: &Path) -> bool {
     )
 }
 
-/// Visits each regular file under `root`, skipping build directories and
-/// honouring `.gitignore`, `.ignore` and global git excludes. The visitor
-/// returns false to stop the walk.
-fn walk_workspace<F>(root: &Path, mut visit: F)
-where
-    F: FnMut(&Path) -> bool,
-{
+/// The walk configuration shared by the serial and the parallel visitors.
+fn workspace_walk(root: &Path) -> ignore::WalkBuilder {
     let root_for_filter = root.to_path_buf();
-    let walker = ignore::WalkBuilder::new(root)
+    let mut builder = ignore::WalkBuilder::new(root);
+    builder
         .hidden(false)
         .git_ignore(true)
         .git_global(true)
@@ -1466,9 +1492,18 @@ where
         .sort_by_file_name(|left, right| left.cmp(right))
         .filter_entry(move |entry| {
             entry.path() == root_for_filter || !is_skipped_directory(entry.path())
-        })
-        .build();
-    for result in walker {
+        });
+    builder
+}
+
+/// Visits each regular file under `root`, skipping build directories and
+/// honouring `.gitignore`, `.ignore` and global git excludes. The visitor
+/// returns false to stop the walk.
+fn walk_workspace<F>(root: &Path, mut visit: F)
+where
+    F: FnMut(&Path) -> bool,
+{
+    for result in workspace_walk(root).build() {
         let Ok(entry) = result else {
             continue;
         };
@@ -1480,6 +1515,35 @@ where
             break;
         }
     }
+}
+
+/// The same walk spread over every available core. The visitor runs on several
+/// threads, so it must be `Sync` and must not assume visit order; returning
+/// false stops the thread that made that call, and the others stop on their
+/// next file. A whole-tree search was the one operation that pinned a single
+/// core for the length of the scan.
+fn walk_workspace_parallel<F>(root: &Path, visit: &F)
+where
+    F: Fn(&Path) -> bool + Sync,
+{
+    workspace_walk(root).build_parallel().run(|| {
+        Box::new(|result: Result<ignore::DirEntry, ignore::Error>| {
+            let Ok(entry) = result else {
+                return ignore::WalkState::Continue;
+            };
+            if !entry
+                .file_type()
+                .is_some_and(|file_type| file_type.is_file())
+            {
+                return ignore::WalkState::Continue;
+            }
+            if visit(entry.path()) {
+                ignore::WalkState::Continue
+            } else {
+                ignore::WalkState::Quit
+            }
+        })
+    });
 }
 
 /// A glob without a separator matches the file name; one with a separator

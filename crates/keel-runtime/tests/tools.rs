@@ -1098,3 +1098,42 @@ async fn shell_background_without_a_registry_is_refused() {
         .error()
         .is_some_and(|error| error.message.contains("background execution")));
 }
+
+#[tokio::test]
+async fn code_search_keeps_path_order_when_threads_race() {
+    let dir = tempfile::tempdir().unwrap();
+    for file in 0..40 {
+        std::fs::write(
+            dir.path().join(format!("file_{file:02}.txt")),
+            "hit one\nhit two\n",
+        )
+        .unwrap();
+    }
+
+    let tool = CodeSearchTool::new();
+    let mut search = ToolArgs::new();
+    search.insert("query", ArgValue::String("hit".to_owned()));
+    search.insert("max_results", ArgValue::Integer(10));
+
+    let result = tool.call(search, &ctx(dir.path())).await;
+
+    assert!(result.is_success());
+    let content = result.content().unwrap();
+    let lines: Vec<&str> = content
+        .lines()
+        .filter(|line| line.contains(": hit"))
+        .collect();
+    assert_eq!(
+        lines.len(),
+        10,
+        "the cap stays exact when threads race: {content}"
+    );
+    let paths: Vec<&str> = lines
+        .iter()
+        .map(|line| line.split(':').next().unwrap_or_default())
+        .collect();
+    let mut sorted = paths.clone();
+    sorted.sort_unstable();
+    assert_eq!(paths, sorted, "results stay in path order: {content}");
+    assert!(content.contains("stopped after 10 matches"), "{content}");
+}
