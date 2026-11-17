@@ -5,7 +5,7 @@ use std::time::Duration;
 
 use keel_core::{
     CompactionStep, ContextRecipe, InteractionPolicy, KernelError, MemoryMode, MemoryPolicy,
-    ModelRoute, OnTimeout, PermissionLevel, PromotionMode, VerificationMode,
+    ModelRoute, OnTimeout, PermissionLevel, PromotionMode, Sampling, VerificationMode,
 };
 use serde::Deserialize;
 
@@ -29,8 +29,6 @@ struct ProfileFile {
 #[serde(deny_unknown_fields)]
 struct ProfileSection {
     name: String,
-    #[serde(default)]
-    extends: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -51,6 +49,12 @@ struct ModelSection {
     max_output_tokens: u32,
     #[serde(default = "default_context_window")]
     context_window: u32,
+    /// Sampling knobs. Absent means the provider's own default, and nothing is
+    /// written into the request body.
+    #[serde(default)]
+    temperature: Option<f64>,
+    #[serde(default)]
+    top_p: Option<f64>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,17 +155,97 @@ pub fn load_profile(path: &Path) -> Result<RuntimeConfig, KernelError> {
     from_profile_str(&raw, base_dir)
 }
 
-/// Resolves a minimal M1 profile. Unknown TOML fields are errors.
-pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, KernelError> {
-    let file: ProfileFile = toml::from_str(raw).map_err(|error| KernelError::InvalidProfile {
-        message: error.to_string(),
-    })?;
+/// Resolves `[profile] extends` into one document.
+///
+/// The parent is read the same way, so a chain of any depth works. Field by
+/// field: the child wins on every key it writes, tables merge key by key, and
+/// arrays and scalars replace wholesale. A child that writes `visible` in
+/// `[tools]` therefore states the whole list, not an addition to the parent's.
+fn resolve_extends(raw: &str, base_dir: &Path) -> Result<toml::Value, KernelError> {
+    let mut visited = Vec::new();
+    inherit(raw, base_dir, &mut visited)
+}
 
-    if file.profile.extends.is_some() {
+fn inherit(
+    raw: &str,
+    base_dir: &Path,
+    visited: &mut Vec<std::path::PathBuf>,
+) -> Result<toml::Value, KernelError> {
+    let mut document: toml::Value =
+        toml::from_str(raw).map_err(|error| KernelError::InvalidProfile {
+            message: error.to_string(),
+        })?;
+    let Some(name) = document
+        .get("profile")
+        .and_then(|profile| profile.get("extends"))
+        .and_then(toml::Value::as_str)
+        .map(str::to_owned)
+    else {
+        return Ok(document);
+    };
+    let path = base_dir.join(&name);
+    let canonical = fs::canonicalize(&path).map_err(|error| KernelError::InvalidProfile {
+        message: format!("cannot read parent profile `{}`: {error}", path.display()),
+    })?;
+    if visited.contains(&canonical) {
         return Err(KernelError::InvalidProfile {
-            message: "profile inheritance is not supported in M1".to_owned(),
+            message: format!("profile inheritance is cyclic at `{}`", path.display()),
         });
     }
+    if visited.len() >= MAX_INHERITANCE_DEPTH {
+        return Err(KernelError::InvalidProfile {
+            message: format!("profile inheritance is deeper than {MAX_INHERITANCE_DEPTH}"),
+        });
+    }
+    let parent_raw =
+        fs::read_to_string(&canonical).map_err(|error| KernelError::InvalidProfile {
+            message: format!("cannot read parent profile `{}`: {error}", path.display()),
+        })?;
+    let parent_dir = canonical.parent().unwrap_or(base_dir).to_path_buf();
+    visited.push(canonical);
+    let parent = inherit(&parent_raw, &parent_dir, visited)?;
+    visited.pop();
+    // The key is where the parent came from, not a profile field. A resolved
+    // document must not carry it.
+    if let Some(table) = document
+        .get_mut("profile")
+        .and_then(toml::Value::as_table_mut)
+    {
+        table.remove("extends");
+    }
+    Ok(merge(parent, document))
+}
+
+/// Merges two documents, the child winning. Tables merge key by key; every
+/// other value is replaced.
+fn merge(parent: toml::Value, child: toml::Value) -> toml::Value {
+    match (parent, child) {
+        (toml::Value::Table(mut merged), toml::Value::Table(child)) => {
+            for (key, value) in child {
+                let inherited = match merged.remove(&key) {
+                    Some(parent) => merge(parent, value),
+                    None => value,
+                };
+                merged.insert(key, inherited);
+            }
+            toml::Value::Table(merged)
+        }
+        (_, child) => child,
+    }
+}
+
+/// The deepest chain of `extends` a profile may follow. A cycle is caught by
+/// the visited list below; this limit stops a pathological acyclic chain.
+const MAX_INHERITANCE_DEPTH: usize = 8;
+
+/// Resolves a minimal M1 profile. Unknown TOML fields are errors.
+pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, KernelError> {
+    let document = resolve_extends(raw, base_dir)?;
+    let file: ProfileFile = document
+        .try_into()
+        .map_err(|error| KernelError::InvalidProfile {
+            message: error.to_string(),
+        })?;
 
     let mut seen_stages = BTreeSet::new();
     for stage in &file.context.stages {
@@ -217,6 +301,27 @@ pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, Ker
             message: "model provider and model must not be empty".to_owned(),
         });
     }
+    // A knob outside its range is a typo, not a request the provider would
+    // refuse later with a number in the message. Reject it here, where the file
+    // and the field are named.
+    if let Some(temperature) = file.model.temperature {
+        if !(0.0..=2.0).contains(&temperature) {
+            return Err(KernelError::InvalidProfile {
+                message: format!("temperature {temperature} is outside 0.0..=2.0"),
+            });
+        }
+    }
+    if let Some(top_p) = file.model.top_p {
+        if !(0.0..=1.0).contains(&top_p) {
+            return Err(KernelError::InvalidProfile {
+                message: format!("top_p {top_p} is outside 0.0..=1.0"),
+            });
+        }
+    }
+    let sampling = Sampling {
+        temperature: file.model.temperature,
+        top_p: file.model.top_p,
+    };
 
     let permission_level = parse_permission_level(&file.permission.level)?;
     let verification = parse_verification_mode(&file.verification.mode)?;
@@ -261,6 +366,7 @@ pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, Ker
         model_route: ModelRoute {
             provider: file.model.provider,
             model: file.model.model,
+            sampling,
         },
         max_output_tokens: file.model.max_output_tokens,
         context_window: file.model.context_window,

@@ -159,6 +159,7 @@ fn probe_config() -> RuntimeConfig {
         model_route: ModelRoute {
             provider: "mock".to_owned(),
             model: "probe".to_owned(),
+            sampling: Default::default(),
         },
         model_base_url: None,
         api_key_env: None,

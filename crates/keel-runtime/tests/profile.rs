@@ -173,9 +173,14 @@ fn unknown_fields_are_rejected() {
 }
 
 #[test]
-fn profile_inheritance_is_rejected_in_m1() {
+fn an_extends_that_names_no_file_is_rejected() {
     let raw = MINIMAL.replace("name = \"test\"", "name = \"test\"\nextends = \"default\"");
-    assert!(parse(&raw).is_err());
+    let error = parse(&raw).expect_err("a parent that is not there is an error");
+
+    assert!(
+        error.to_string().contains("parent profile"),
+        "the message should name what is missing: {error}"
+    );
 }
 
 #[test]
@@ -350,5 +355,110 @@ fn the_default_limits_fit_a_long_task() {
         limits.max_turn_input_tokens >= 1_000_000,
         "a turn needs a cost budget larger than one context: {}",
         limits.max_turn_input_tokens
+    );
+}
+
+#[test]
+fn a_profile_carries_its_sampling_knobs_into_the_route() {
+    let raw = MINIMAL.replace("[model]", "[model]\ntemperature = 0.7\ntop_p = 0.9");
+    let config = parse(&raw).expect("the knobs are in range");
+
+    assert_eq!(config.model_route.sampling.temperature, Some(0.7));
+    assert_eq!(config.model_route.sampling.top_p, Some(0.9));
+}
+
+#[test]
+fn a_profile_without_sampling_knobs_asks_for_nothing() {
+    let config = parse(MINIMAL).expect("no knobs is valid");
+
+    assert_eq!(config.model_route.sampling, keel_core::Sampling::default());
+}
+
+#[test]
+fn sampling_knobs_outside_their_range_are_rejected() {
+    let hot = MINIMAL.replace("[model]", "[model]\ntemperature = 2.5");
+    let narrow = MINIMAL.replace("[model]", "[model]\ntop_p = 1.5");
+
+    assert!(parse(&hot).is_err(), "temperature 2.5 should be refused");
+    assert!(parse(&narrow).is_err(), "top_p 1.5 should be refused");
+}
+
+const PARENT: &str = r#"
+[model]
+provider = "mock"
+model = "mock-parent"
+thinking_budget = 0
+max_output_tokens = 64
+temperature = 0.3
+
+[context]
+stages = ["system", "latest"]
+budget_tokens = 128
+"#;
+
+/// A child that writes one field of `[model]` keeps the rest of its parent's
+/// block, and one that writes none of `[context]` keeps all of it.
+#[test]
+fn a_child_profile_inherits_field_by_field() {
+    let dir = workspace();
+    std::fs::write(dir.path().join("base.toml"), PARENT).unwrap();
+    let child = MINIMAL
+        .replace("name = \"test\"", "name = \"child\"\nextends = \"base.toml\"")
+        .replace(
+            "[model]\nprovider = \"mock\"\nmodel = \"mock-test\"\nthinking_budget = 0\nmax_output_tokens = 64\n",
+            "[model]\nmodel = \"mock-child\"\n",
+        )
+        .replace(
+            "[context]\nstages = [\"system\", \"latest\"]\nbudget_tokens = 128\n",
+            "",
+        );
+    let config = from_profile_str(&child, dir.path()).expect("the chain resolves");
+
+    assert_eq!(config.profile_name, "child");
+    assert_eq!(config.model_route.provider, "mock");
+    assert_eq!(config.model_route.model, "mock-child");
+    assert_eq!(config.model_route.sampling.temperature, Some(0.3));
+    assert_eq!(config.context.budget_tokens, 128);
+}
+
+#[test]
+fn an_array_in_a_child_replaces_its_parent_array() {
+    let dir = workspace();
+    std::fs::write(
+        dir.path().join("base.toml"),
+        format!("{PARENT}\n[tools]\nvisible = [\"read_file\", \"shell\"]\nbudget = 7\n"),
+    )
+    .unwrap();
+    let child = MINIMAL
+        .replace(
+            "name = \"test\"",
+            "name = \"child\"\nextends = \"base.toml\"",
+        )
+        .replace("visible = []", "visible = [\"echo\"]")
+        .replace("budget = 0", "budget = 3");
+    let config = from_profile_str(&child, dir.path()).expect("the chain resolves");
+
+    assert_eq!(config.visible_tool_names, vec!["echo".to_owned()]);
+    assert_eq!(config.tool_budget, 3);
+}
+
+#[test]
+fn a_profile_that_extends_itself_is_refused() {
+    let dir = workspace();
+    std::fs::write(
+        dir.path().join("loop.toml"),
+        MINIMAL.replace(
+            "name = \"test\"",
+            "name = \"loop\"\nextends = \"loop.toml\"",
+        ),
+    )
+    .unwrap();
+    let raw = std::fs::read_to_string(dir.path().join("loop.toml")).unwrap();
+
+    let error = from_profile_str(&raw, dir.path()).expect_err("a cycle is refused");
+
+    assert!(
+        error.to_string().contains("cyclic"),
+        "the message should name the cycle: {error}"
     );
 }

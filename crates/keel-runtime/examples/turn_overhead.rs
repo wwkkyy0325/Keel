@@ -45,6 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         model_route: ModelRoute {
             provider: "mock".to_owned(),
             model: "mock-benchmark".to_owned(),
+            sampling: Default::default(),
         },
         model_base_url: None,
         api_key_env: None,

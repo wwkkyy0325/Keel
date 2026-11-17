@@ -49,6 +49,7 @@ pub fn runtime_config(
         model_route: ModelRoute {
             provider: "mock".to_owned(),
             model: "mock-test".to_owned(),
+            sampling: Default::default(),
         },
         model_base_url: None,
         api_key_env: None,

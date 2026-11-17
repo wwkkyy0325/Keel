@@ -45,6 +45,7 @@ fn request() -> ModelRequest {
         route: ModelRoute {
             provider: "openai".to_owned(),
             model: "test-model".to_owned(),
+            sampling: Default::default(),
         },
         reasoning: ReasoningLevel::Low,
     }
@@ -300,4 +301,26 @@ fn a_body_without_a_cap_is_not_clamped() {
     let mut body = json!({"model": "m"});
     assert!(!clamp_max_tokens(&mut body, 1024));
     assert!(body.get("max_tokens").is_none());
+}
+
+#[test]
+fn the_profiles_sampling_knobs_reach_the_body() {
+    let mut request = request();
+    request.route.sampling = keel_core::Sampling {
+        temperature: Some(0.4),
+        top_p: Some(0.9),
+    };
+
+    let body = build_request(&request, "fallback", None);
+
+    assert_eq!(body["temperature"], 0.4);
+    assert_eq!(body["top_p"], 0.9);
+}
+
+#[test]
+fn an_unset_sampling_knob_stays_out_of_the_body() {
+    let body = build_request(&request(), "fallback", None);
+
+    assert!(body.get("temperature").is_none());
+    assert!(body.get("top_p").is_none());
 }

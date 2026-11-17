@@ -12,11 +12,24 @@ pub enum ModelRole {
     Commit,
 }
 
-/// Provider and model selected for a role.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Provider and model selected for a role, with the sampling knobs the
+/// profile asked for.
+#[derive(Debug, Clone, PartialEq)]
 pub struct ModelRoute {
     pub provider: String,
     pub model: String,
+    pub sampling: Sampling,
+}
+
+/// Sampling parameters for a model call.
+///
+/// A knob left at `None` is not written into the request body, so the
+/// provider's own default stands. An adapter that cannot carry a knob must
+/// leave it out rather than substitute a value.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Sampling {
+    pub temperature: Option<f64>,
+    pub top_p: Option<f64>,
 }
 
 /// Compaction ladder steps.

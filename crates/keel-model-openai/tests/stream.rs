@@ -136,6 +136,7 @@ fn request() -> ModelRequest {
         route: ModelRoute {
             provider: "openai".to_owned(),
             model: "test-model".to_owned(),
+            sampling: Default::default(),
         },
         reasoning: ReasoningLevel::Low,
     }

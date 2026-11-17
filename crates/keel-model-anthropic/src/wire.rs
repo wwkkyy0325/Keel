@@ -11,8 +11,8 @@ use std::sync::Arc;
 use base64::Engine as _;
 use keel_core::{
     ArgValue, ErrorCode, ImagePart, InteractionKind, InteractionOption, InteractionRequest,
-    Message, MessageRole, ModelChunk, ModelError, ModelRequest, ParamKind, TokenUsage, ToolArgs,
-    ToolCallId, ToolCallRequest, ToolSchema, TurnId,
+    Message, MessageRole, ModelChunk, ModelError, ModelRequest, ParamKind, Sampling, TokenUsage,
+    ToolArgs, ToolCallId, ToolCallRequest, ToolSchema, TurnId,
 };
 use serde_json::{json, Map, Value};
 
@@ -52,7 +52,21 @@ pub fn build_request(request: &ModelRequest, fallback_model: &str) -> Value {
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
+    apply_sampling(&mut body, &request.route.sampling);
     body
+}
+
+/// Writes the profile's sampling knobs into the body. A knob the profile did
+/// not set stays out, so the provider's own default applies. `top_k` is absent
+/// from the profile schema on purpose: this wire carries it and the OpenAI one
+/// does not, so a knob only one provider accepts would split the rigs.
+fn apply_sampling(body: &mut Value, sampling: &Sampling) {
+    if let Some(temperature) = sampling.temperature {
+        body["temperature"] = Value::from(temperature);
+    }
+    if let Some(top_p) = sampling.top_p {
+        body["top_p"] = Value::from(top_p);
+    }
 }
 
 fn messages_json(messages: &[Arc<Message>]) -> Vec<Value> {
@@ -565,6 +579,7 @@ mod tests {
             route: ModelRoute {
                 provider: "anthropic".to_owned(),
                 model: "claude-test".to_owned(),
+                sampling: Default::default(),
             },
             reasoning: ReasoningLevel::Low,
         }
@@ -874,5 +889,27 @@ mod tests {
     fn an_object_argument_is_retryable() {
         let error = parse_tool_args(&json!({"options": {"a": 1}})).unwrap_err();
         assert!(error.retryable);
+    }
+
+    #[test]
+    fn the_profiles_sampling_knobs_reach_the_body() {
+        let mut request = request();
+        request.route.sampling = Sampling {
+            temperature: Some(0.4),
+            top_p: Some(0.9),
+        };
+
+        let body = build_request(&request, "fallback");
+
+        assert_eq!(body["temperature"], 0.4);
+        assert_eq!(body["top_p"], 0.9);
+    }
+
+    #[test]
+    fn an_unset_sampling_knob_stays_out_of_the_body() {
+        let body = build_request(&request(), "fallback");
+
+        assert!(body.get("temperature").is_none());
+        assert!(body.get("top_p").is_none());
     }
 }

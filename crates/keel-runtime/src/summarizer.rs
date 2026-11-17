@@ -125,6 +125,7 @@ impl<M: ModelProvider> Summarizer for ProviderSummarizer<M> {
             route: ModelRoute {
                 provider: "summary".to_owned(),
                 model: String::new(),
+                sampling: Default::default(),
             },
             reasoning: ReasoningLevel::None,
         };

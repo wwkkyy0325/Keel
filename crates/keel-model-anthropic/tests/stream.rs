@@ -69,6 +69,7 @@ fn request() -> ModelRequest {
         route: ModelRoute {
             provider: "anthropic-compatible".to_owned(),
             model: "claude-test".to_owned(),
+            sampling: Default::default(),
         },
         reasoning: ReasoningLevel::Low,
     }

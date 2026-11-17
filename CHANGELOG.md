@@ -42,11 +42,29 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   slow to start can widen it without patching the host.
 - The output caps are named after what they hold (`STORED_TOOL_OUTPUT_CHARS`,
   `STORED_THINKING_CHARS`, `UI_PREVIEW_BYTES`); values unchanged.
+- A profile sets the provider's sampling knobs: `[model] temperature` and
+  `top_p`, both optional, carried on `ModelRoute` as `Sampling` and written
+  into the body only when set (ADR 0067). An unset knob means the provider's
+  own default, and a value outside its range is refused where the profile
+  loads, naming the file and the field.
+- A profile inherits from another with `[profile] extends` (ADR 0068). Tables
+  merge key by key, arrays and scalars replace as a whole, a chain may be
+  eight files deep, and a cycle is refused by canonical path. M1 refused the
+  field outright; what it rejected is now implemented.
 
 ### Evidence
 
 - The skip-list divergence reproduced as `vendor/go.mod` reported as a project
   root; `a_dependency_tree_is_not_discovered_as_a_project` covers it.
+- A profile's `temperature` reaches the request body as the number it wrote and
+  an unset knob leaves no key behind, on both wires:
+  `the_profiles_sampling_knobs_reach_the_body` and
+  `an_unset_sampling_knob_stays_out_of_the_body`.
+- `a_child_profile_inherits_field_by_field`,
+  `an_array_in_a_child_replaces_its_parent_array`,
+  `a_profile_that_extends_itself_is_refused` and
+  `an_extends_that_names_no_file_is_rejected` cover the merge and its two
+  refusals.
 - `a_walk_skips_output_and_dependencies_but_not_source`,
   `a_budget_counts_entries_and_then_refuses_every_thread`,
   `a_check_command_dies_at_the_profile_window`,

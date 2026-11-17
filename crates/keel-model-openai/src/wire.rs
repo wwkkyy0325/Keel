@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use base64::Engine as _;
 use keel_core::{
     ArgValue, ErrorCode, ImagePart, InteractionKind, InteractionOption, InteractionRequest,
-    Message, MessageRole, ModelError, ModelRequest, ParamKind, ReasoningLevel, ToolArgs,
+    Message, MessageRole, ModelError, ModelRequest, ParamKind, ReasoningLevel, Sampling, ToolArgs,
     ToolCallId, ToolCallRequest, ToolSchema, TurnId,
 };
 use serde_json::{json, Map, Value};
@@ -62,10 +62,22 @@ pub fn build_request(
     if !tools.is_empty() {
         body["tools"] = Value::Array(tools);
     }
+    apply_sampling(&mut body, &request.route.sampling);
     if let Some(level) = reasoning {
         body["reasoning_effort"] = Value::String(level.as_str().to_owned());
     }
     body
+}
+
+/// Writes the profile's sampling knobs into the body. A knob the profile did
+/// not set stays out, so the provider's own default applies.
+fn apply_sampling(body: &mut Value, sampling: &Sampling) {
+    if let Some(temperature) = sampling.temperature {
+        body["temperature"] = Value::from(temperature);
+    }
+    if let Some(top_p) = sampling.top_p {
+        body["top_p"] = Value::from(top_p);
+    }
 }
 
 /// The output-token ceiling a provider names when it rejects `max_tokens`.
@@ -534,6 +546,7 @@ mod tests {
             route: ModelRoute {
                 provider: "openai".to_owned(),
                 model: "m".to_owned(),
+                sampling: Default::default(),
             },
             reasoning: ReasoningLevel::Low,
         };
@@ -559,6 +572,7 @@ mod tests {
             route: ModelRoute {
                 provider: "openai-compatible".to_owned(),
                 model: "m".to_owned(),
+                sampling: Default::default(),
             },
             reasoning: ReasoningLevel::Low,
         };
@@ -582,6 +596,7 @@ mod tests {
             route: ModelRoute {
                 provider: "openai-compatible".to_owned(),
                 model: "m".to_owned(),
+                sampling: Default::default(),
             },
             reasoning: ReasoningLevel::Low,
         }

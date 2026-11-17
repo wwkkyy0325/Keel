@@ -54,7 +54,7 @@ pub use permission::{
 };
 pub use policy::{
     CommitCtx, CommitDecision, CompactionStep, ContextRecipe, MemoryMode, MemoryPolicy, ModelRole,
-    ModelRoute, Policy, PromotionMode, ReasoningLevel, VerificationMode,
+    ModelRoute, Policy, PromotionMode, ReasoningLevel, Sampling, VerificationMode,
 };
 pub use secret::{detect_secret, redact_secrets, SecretKind};
 pub use session::{
