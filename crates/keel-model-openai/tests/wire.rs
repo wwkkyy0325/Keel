@@ -5,8 +5,8 @@ use keel_core::{
     ReasoningLevel, RiskLevel, ToolArgs, ToolCallId, ToolCallRequest, ToolSchema,
 };
 use keel_model_openai::{
-    build_request, parse_interaction_json, parse_tool_args, FinishedCall, ToolCallAccumulator,
-    CONTROL_TOOL_NAME,
+    build_request, clamp_max_tokens, max_tokens_ceiling, parse_interaction_json, parse_tool_args,
+    FinishedCall, ToolCallAccumulator, CONTROL_TOOL_NAME,
 };
 use serde_json::json;
 
@@ -264,4 +264,40 @@ fn control_tool_call_becomes_an_interaction() {
         FinishedCall::Tool(_) => panic!("expected an interaction"),
         FinishedCall::Malformed { .. } => panic!("expected an interaction"),
     }
+}
+
+#[test]
+fn the_output_ceiling_comes_out_of_an_escaped_rejection() {
+    // 火山方舟 answers in this shape when the route serves a model whose cap is
+    // smaller than the one the profile asked for; the raw body keeps the JSON
+    // escape `\\u003c` instead of `<`.
+    let body = "{\"error\":{\"code\":\"InvalidParameter\",\"param\":\"max_tokens\",\"type\":\"BadRequest\",\"message\":\"The parameter `max_tokens` specified in the request are not valid: integer above maximum value, expected a value \\u003c= 4096, but got 32768 instead.\"}}";
+    assert_eq!(max_tokens_ceiling(body), Some(4096));
+}
+
+#[test]
+fn a_rejection_that_names_no_ceiling_has_none() {
+    assert_eq!(
+        max_tokens_ceiling("{\"error\":{\"message\":\"bad request\"}}"),
+        None
+    );
+    assert_eq!(max_tokens_ceiling("invalid max_tokens"), None);
+    assert_eq!(max_tokens_ceiling("max_tokens expected a value <= "), None);
+}
+
+#[test]
+fn a_cap_that_already_fits_is_left_alone() {
+    let mut body = json!({"max_tokens": 4096});
+    assert!(!clamp_max_tokens(&mut body, 4096));
+    assert_eq!(body["max_tokens"], 4096);
+
+    assert!(clamp_max_tokens(&mut body, 1024));
+    assert_eq!(body["max_tokens"], 1024);
+}
+
+#[test]
+fn a_body_without_a_cap_is_not_clamped() {
+    let mut body = json!({"model": "m"});
+    assert!(!clamp_max_tokens(&mut body, 1024));
+    assert!(body.get("max_tokens").is_none());
 }

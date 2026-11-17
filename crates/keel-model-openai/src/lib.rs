@@ -9,6 +9,6 @@ pub mod wire;
 
 pub use provider::{OpenAiConfig, OpenAiProvider};
 pub use wire::{
-    build_request, parse_interaction_json, parse_tool_args, FinishedCall, ToolCallAccumulator,
-    CONTROL_TOOL_NAME,
+    build_request, clamp_max_tokens, max_tokens_ceiling, parse_interaction_json, parse_tool_args,
+    FinishedCall, ToolCallAccumulator, CONTROL_TOOL_NAME,
 };

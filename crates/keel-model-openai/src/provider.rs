@@ -8,7 +8,14 @@ use keel_core::{
 use serde_json::Value;
 use tokio::sync::mpsc;
 
-use crate::wire::{build_request, FinishedCall, ToolCallAccumulator};
+use crate::wire::{
+    build_request, clamp_max_tokens, max_tokens_ceiling, FinishedCall, ToolCallAccumulator,
+};
+
+/// How many times one call may lower its output cap after a rejection. Two is
+/// enough for a gateway that switches model twice; more only adds latency to a
+/// request that is going to fail anyway.
+const MAX_CLAMP_ATTEMPTS: u32 = 2;
 
 /// Configuration for an OpenAI-compatible endpoint. The API key is never
 /// logged or serialized by this crate.
@@ -64,10 +71,15 @@ impl ModelProvider for OpenAiProvider {
         cancel: &CancelToken,
     ) -> Result<ModelStream, ModelError> {
         let reasoning = self.supports_reasoning.then_some(request.reasoning);
-        let body = build_request(&request, &self.fallback_model, reasoning);
+        let mut body = build_request(&request, &self.fallback_model, reasoning);
         let attempts = self.max_retries.saturating_add(1);
+        // Lowering the cap is not a retry: the same call goes out again at the
+        // ceiling the server named, and this count is bounded so a server that
+        // keeps naming a higher one cannot loop.
+        let mut clamps = 0u32;
+        let mut attempt = 0u32;
 
-        for attempt in 0..attempts {
+        while attempt < attempts {
             if cancel.is_cancelled() {
                 return Err(ModelError::new(
                     ErrorCode::Cancelled,
@@ -103,15 +115,22 @@ impl ModelProvider for OpenAiProvider {
                 }
                 Ok(response) => {
                     let status = response.status();
+                    let text = response.text().await.unwrap_or_default();
+                    if let Some(ceiling) = max_tokens_ceiling(&text) {
+                        if clamps < MAX_CLAMP_ATTEMPTS && clamp_max_tokens(&mut body, ceiling) {
+                            clamps += 1;
+                            continue;
+                        }
+                    }
                     let retryable = status.is_server_error() || status.as_u16() == 429;
-                    let body = response.text().await.unwrap_or_default();
                     let error = ModelError::new(
                         ErrorCode::ModelProvider,
-                        format!("provider returned {status}: {body}"),
+                        format!("provider returned {status}: {text}"),
                         retryable,
                     );
                     if retryable && attempt + 1 < attempts {
                         backoff(cancel, attempt).await?;
+                        attempt += 1;
                         continue;
                     }
                     return Err(error);
@@ -121,6 +140,7 @@ impl ModelProvider for OpenAiProvider {
                     let error = ModelError::provider(error.to_string());
                     if retryable && attempt + 1 < attempts {
                         backoff(cancel, attempt).await?;
+                        attempt += 1;
                         continue;
                     }
                     return Err(error);

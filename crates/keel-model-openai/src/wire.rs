@@ -68,6 +68,43 @@ pub fn build_request(
     body
 }
 
+/// The output-token ceiling a provider names when it rejects `max_tokens`.
+///
+/// A gateway can answer with a smaller model than the id asked for — 火山方舟
+/// routes between models and carries only `thinking` across a switch — so the
+/// cap in the profile belongs to the model the client named, not to the one
+/// that answered. The rejection states the real one: `expected a value
+/// \\u003c= 4096, but got 32768 instead`. The body is the raw HTTP text, so the
+/// JSON escape is still in it and is normalised before the scan.
+pub fn max_tokens_ceiling(body: &str) -> Option<u32> {
+    let lowered = body
+        .to_ascii_lowercase()
+        .replace("\\u003c", "<")
+        .replace("\\u003e", ">");
+    let named = lowered.find("max_tokens")?;
+    let rest = &lowered[named..];
+    let marker = rest.find("<=")?;
+    let digits: String = rest[marker + 2..]
+        .trim_start()
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits.parse().ok()
+}
+
+/// Lowers `max_tokens` to `ceiling`. False when the body already fits, so a
+/// caller cannot spend attempts on the same rejection twice.
+pub fn clamp_max_tokens(body: &mut Value, ceiling: u32) -> bool {
+    let Some(current) = body.get("max_tokens").and_then(Value::as_u64) else {
+        return false;
+    };
+    if current <= u64::from(ceiling) {
+        return false;
+    }
+    body["max_tokens"] = Value::from(ceiling);
+    true
+}
+
 /// Parses the JSON string carried in a tool-call `arguments` field.
 pub fn parse_tool_args(value: &Value) -> Result<ToolArgs, ModelError> {
     let object = value
