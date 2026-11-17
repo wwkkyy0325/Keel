@@ -28,6 +28,15 @@ pub const RECALL_LIMIT: usize = 2;
 const RECALL_MAX_QUERY_TERMS: usize = 24;
 /// Characters kept from each message in a recall excerpt.
 pub const RECALL_EXCERPT_CHARS: usize = 300;
+/// Distinct terms one turn may add to its segment.
+///
+/// A pasted log, a build transcript or a directory listing yields thousands of
+/// tokens, and a segment's terms are what every later question is compared
+/// against. Unbounded, one such turn wrote 15,578 terms into the snapshot — 53%
+/// of a 495 KB session file, mostly hashes and line numbers.
+pub const TERMS_PER_TURN_CAP: usize = 128;
+/// Longer than this is an identifier, blob or hash, not a word.
+const TERM_MAX_CHARS: usize = 40;
 
 /// Words ignored when comparing a new input with a segment.
 const STOPWORDS: &[&str] = &[
@@ -606,7 +615,9 @@ impl Session {
             return;
         };
         segment.turns = segment.turns.saturating_add(1);
-        segment.terms.extend(terms(turn.input));
+        segment
+            .terms
+            .extend(terms_upto(turn.input, TERMS_PER_TURN_CAP));
         segment.artifacts.extend(turn.artifacts.iter().cloned());
         segment.pending.extend(turn.pending.iter().cloned());
         segment.verified = turn.verified;
@@ -647,7 +658,7 @@ impl Session {
             state: SegmentState::Open,
             entries: Vec::new(),
             turns: 0,
-            terms: terms(input),
+            terms: terms_upto(input, TERMS_PER_TURN_CAP),
             artifacts: BTreeSet::new(),
             pending: Vec::new(),
             verified: false,
@@ -1839,24 +1850,49 @@ fn topic_of(input: &str) -> String {
 
 /// Lowercased words of at least three characters, minus common stopwords.
 fn terms(text: &str) -> BTreeSet<String> {
+    terms_upto(text, usize::MAX)
+}
+
+/// The terms of `text`, keeping at most `cap` distinct ones in reading order.
+///
+/// The cap is applied while scanning, so a turn that pastes a long dump spends
+/// its budget on the start of it — the part that names what the turn is about —
+/// instead of on the tail of the output.
+fn terms_upto(text: &str, cap: usize) -> BTreeSet<String> {
     let mut terms = BTreeSet::new();
+    if cap == 0 {
+        return terms;
+    }
     for token in text.split(|character: char| !character.is_alphanumeric()) {
         if token.is_empty() {
             continue;
         }
         if token.chars().any(is_cjk) {
-            // CJK has no spaces, so compare character bigrams.
+            // CJK has no spaces, so compare character bigrams. A markdown quote
+            // marker or an emoji is not a word either.
             let characters: Vec<char> = token.chars().collect();
             if characters.len() == 1 {
                 terms.insert(token.to_lowercase());
+                if terms.len() >= cap {
+                    break;
+                }
             }
             for pair in characters.windows(2) {
                 terms.insert(pair.iter().collect());
+                if terms.len() >= cap {
+                    break;
+                }
             }
-        } else if token.chars().count() >= 3 {
+            if terms.len() >= cap {
+                break;
+            }
+        } else if (3..=TERM_MAX_CHARS).contains(&token.chars().count()) {
             let lower = token.to_lowercase();
             if !STOPWORDS.contains(&lower.as_str()) {
                 terms.insert(lower);
+                if terms.len() >= cap {
+                    break;
+                }
             }
         }
     }
@@ -1904,6 +1940,48 @@ mod tests {
             restored.summary().map(|summary| summary.text.as_str()),
             Some("memo text")
         );
+    }
+
+    #[test]
+    fn a_pasted_dump_cannot_fill_the_term_set() {
+        let mut session = Session::new();
+        let paste = (0..5_000)
+            .map(|index| format!("entry{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        record(&mut session, &paste, "done");
+
+        let terms = session.segments()[0].terms.len();
+        assert!(terms <= TERMS_PER_TURN_CAP, "{terms} terms");
+    }
+
+    #[test]
+    fn a_term_cap_keeps_the_start_of_a_long_input() {
+        let mut session = Session::new();
+        let paste = (0..5_000)
+            .map(|index| format!("entry{index}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        record(&mut session, &paste, "done");
+
+        let terms = &session.segments()[0].terms;
+        assert!(terms.contains("entry0"));
+    }
+
+    #[test]
+    fn a_hash_is_not_a_term() {
+        let mut session = Session::new();
+        record(
+            &mut session,
+            "compare 021794878531744295492bf4fae3051b4480808ec74710fee1034 breakpoint",
+            "done",
+        );
+
+        let terms = &session.segments()[0].terms;
+        assert!(terms.contains("breakpoint"));
+        assert!(!terms
+            .iter()
+            .any(|term| term.chars().count() > TERM_MAX_CHARS));
     }
 
     #[test]

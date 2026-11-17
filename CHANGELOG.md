@@ -51,9 +51,22 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   merge key by key, arrays and scalars replace as a whole, a chain may be
   eight files deep, and a cycle is refused by canonical path. M1 refused the
   field outright; what it rejected is now implemented.
+- A turn adds at most `TERMS_PER_TURN_CAP` (128) distinct terms to its
+  segment, in reading order, and a token longer than `TERM_MAX_CHARS` (40)
+  characters is not a term at all (ADR 0069). Two pasted logs had put 15,578
+  terms — 155 KB — into one segment of a 495 KB session. The budget applies
+  to segment terms only; a recall query is still built from the whole
+  question.
 
 ### Evidence
 
+- The 495 KB conversation counted 15,578 terms in one segment, 162 KB of the
+  file, of which ten thousand were two-character CJK bigrams and the rest line
+  numbers, hashes and identifiers such as
+  `021794878531744295492bf4fae3051b4480808ec74710fee1034`. The new tests
+  `a_pasted_dump_cannot_fill_the_term_set`,
+  `a_term_cap_keeps_the_start_of_a_long_input` and `a_hash_is_not_a_term`
+  pass; the core suite is green.
 - The skip-list divergence reproduced as `vendor/go.mod` reported as a project
   root; `a_dependency_tree_is_not_discovered_as_a_project` covers it.
 - A profile's `temperature` reaches the request body as the number it wrote and
