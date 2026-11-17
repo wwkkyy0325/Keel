@@ -17,6 +17,9 @@ const LIMIT: usize = 4;
 const HARD_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const TAIL_LINES: usize = 40;
 const TAIL_CHARS: usize = 4000;
+/// A background row shows the command, not only the program, so the registry
+/// keeps one bounded line per task. A polled snapshot must stay cheap.
+const COMMAND_CHARS: usize = 400;
 
 /// One finished background command.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -42,10 +45,32 @@ struct Running {
     pid: u32,
     turn_id: TurnId,
     program: String,
+    /// The command as it was started, bounded and redacted: a row can say
+    /// `sh -c ffmpeg …` instead of only `sh`.
+    command: String,
     child: Child,
     started: Instant,
+    /// The runtime measured when the exit was first seen. `started.elapsed()`
+    /// keeps counting after the process is gone, which left a finished row's
+    /// clock running; the value is frozen here instead.
+    ended_ms: Option<u64>,
     output: PathBuf,
     max_duration: Option<Duration>,
+}
+
+impl Running {
+    /// Records the first observed exit and reports the frozen runtime.
+    fn finish(&mut self) {
+        if self.ended_ms.is_none() {
+            self.ended_ms = Some(self.started.elapsed().as_millis() as u64);
+        }
+    }
+
+    /// Milliseconds the command ran: live while it runs, frozen once it ends.
+    fn runtime_ms(&self) -> u64 {
+        self.ended_ms
+            .unwrap_or_else(|| self.started.elapsed().as_millis() as u64)
+    }
 }
 
 #[derive(Default)]
@@ -59,9 +84,12 @@ struct State {
 pub struct BackgroundSnapshot {
     pub id: String,
     pub program: String,
+    /// The whole command line, so a row shows what runs. Bounded and redacted.
+    pub command: String,
     pub pid: u32,
     pub running: bool,
     pub exit_code: Option<i32>,
+    /// Runtime in milliseconds. Frozen at the exit, not the poll.
     pub duration_ms: u64,
     pub output_path: String,
 }
@@ -158,16 +186,20 @@ impl LocalBackgroundTasks {
             .iter_mut()
             .map(|task| {
                 let (running, exit_code) = match task.child.try_wait() {
-                    Ok(Some(status)) => (false, status.code()),
+                    Ok(Some(status)) => {
+                        task.finish();
+                        (false, status.code())
+                    }
                     _ => (true, None),
                 };
                 BackgroundSnapshot {
                     id: format!("bg-{}", task.id),
                     program: task.program.clone(),
+                    command: task.command.clone(),
                     pid: task.pid,
                     running,
                     exit_code,
-                    duration_ms: task.started.elapsed().as_millis() as u64,
+                    duration_ms: task.runtime_ms(),
                     output_path: task.output.display().to_string(),
                 }
             })
@@ -193,13 +225,16 @@ impl BackgroundTasks for LocalBackgroundTasks {
         let output = self.outputs.join(format!("{id}.log"));
         let child = command::spawn_background(spec, &output)?;
         let pid = child.id();
+        let command = command_line(spec);
         state.tasks.push(Running {
             id: next_id,
             pid,
             turn_id,
             program: spec.program.to_owned(),
+            command,
             child,
             started: Instant::now(),
+            ended_ms: None,
             output: output.clone(),
             max_duration: spec.max_duration,
         });
@@ -254,12 +289,18 @@ impl BackgroundTasks for LocalBackgroundTasks {
                     Ok(Some(status)) => status.code(),
                     _ => None,
                 };
+                // The runtime, the output path and the tail are read before
+                // the fields move: a finished task reports the runtime it had
+                // when it exited, not at the drain.
+                task.finish();
+                let duration_ms = task.runtime_ms();
+                let tail = read_tail(&task.output);
                 finished.push(BackgroundResult {
                     id: format!("bg-{}", task.id),
                     program: task.program,
                     exit_code,
-                    duration_ms: task.started.elapsed().as_millis() as u64,
-                    tail: read_tail(&task.output),
+                    duration_ms,
+                    tail,
                     output_path: task.output,
                 });
             } else {
@@ -288,12 +329,28 @@ impl Drop for LocalBackgroundTasks {
                         program: task.program.clone(),
                         output_path: task.output.display().to_string(),
                         exit_code: None,
-                        duration_ms: task.started.elapsed().as_millis() as u64,
+                        duration_ms: task.runtime_ms(),
                     });
                 }
             }
         }
     }
+}
+
+/// The command a row shows: program and arguments, bounded and redacted.
+fn command_line(spec: &CommandSpec<'_>) -> String {
+    let mut line = String::from(spec.program);
+    for arg in spec.args {
+        line.push(' ');
+        line.push_str(arg);
+    }
+    let line = keel_core::redact_secrets(&line);
+    if line.chars().count() <= COMMAND_CHARS {
+        return line;
+    }
+    let mut cut: String = line.chars().take(COMMAND_CHARS).collect();
+    cut.push('\u{2026}');
+    cut
 }
 
 fn read_tail(path: &Path) -> String {
@@ -386,6 +443,46 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_ne!(results[0].exit_code, Some(0));
         assert_eq!(tasks.running(), 0);
+    }
+
+    #[test]
+    fn a_snapshot_names_the_command_and_freezes_its_clock_at_the_exit() {
+        if !python_available() {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let tasks = LocalBackgroundTasks::new(dir.path().join("outputs"));
+        let args = vec!["-c".to_owned(), "print('done')".to_owned()];
+        let spec = CommandSpec {
+            program: "python",
+            args: &args,
+            cwd: dir.path(),
+            timeout: Duration::from_secs(5),
+            max_duration: None,
+        };
+        tasks.start(TurnId::new(1), &spec).unwrap();
+
+        // The row shows what runs, not only the program name.
+        let command = tasks.snapshot()[0].command.clone();
+        assert!(command.starts_with("python -c "), "{command}");
+        assert!(command.contains("print('done')"), "{command}");
+
+        // The command exits in milliseconds. `started.elapsed()` keeps
+        // counting after that, which left a finished row's clock running.
+        let mut frozen = None;
+        for _ in 0..200 {
+            let task = tasks.snapshot().remove(0);
+            if !task.running {
+                frozen = Some(task.duration_ms);
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let frozen = frozen.expect("the command exits");
+        std::thread::sleep(Duration::from_millis(60));
+        let task = tasks.snapshot().remove(0);
+        assert!(!task.running);
+        assert_eq!(task.duration_ms, frozen, "the runtime stops at the exit");
     }
 
     #[test]
