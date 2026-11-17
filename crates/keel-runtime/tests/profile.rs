@@ -67,6 +67,26 @@ fn coding_profile_loads() {
 }
 
 #[test]
+fn verification_command_timeout_defaults_to_a_minute_and_follows_the_profile() {
+    let config = parse(MINIMAL).unwrap();
+    assert_eq!(
+        config.verification_timeout,
+        std::time::Duration::from_secs(60),
+        "a profile that says nothing gets the kernel default"
+    );
+
+    let widened = MINIMAL.replace(
+        "[verification]\nmode = \"none\"",
+        "[verification]\nmode = \"none\"\ncommand_timeout_ms = 180000",
+    );
+    let config = parse(&widened).unwrap();
+    assert_eq!(
+        config.verification_timeout,
+        std::time::Duration::from_secs(180)
+    );
+}
+
+#[test]
 fn openai_profile_loads_and_validates() {
     let config = load_profile(&repo_root().join("variants/coding/profile.openai.toml")).unwrap();
     assert_eq!(config.profile_name, "coding-openai");

@@ -39,6 +39,7 @@ pub fn runtime_config(
         },
         thinking_budget: 0,
         verification: VerificationMode::None,
+        verification_timeout: Duration::from_secs(60),
         memory: MemoryPolicy {
             mode: MemoryMode::Off,
             promotion: PromotionMode::Strict,

@@ -24,9 +24,37 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   `CREATE_NO_WINDOW` (ADR 0059). A GUI host used to flash a console window
   for every child: each shell call, git probe and `ffprobe`, and a background
   command kept one open for its whole run.
+- `glob` and `code_search` share one build-directory list, owned by
+  `keel-runtime::tools::is_skipped_directory` (ADR 0063). The runtime and the
+  reference host had drifted: `vendor/` and `site-packages/` were skipped by
+  one and searched as project source by the other.
+- A workspace walk has a budget — 200 000 entries or 5 s, whichever comes
+  first — and a result that ran out says `... stopped after N entries
+  visited` (ADR 0064). `glob` for a file in a home directory used to walk to
+  the end and take a minute.
+- `edit_file` treats "the file already contains the target text" as success and
+  writes nothing; `multi_edit` and `apply_edits` skip that entry and report the
+  rest (ADR 0066). A no-op edit used to fail as an ambiguous match, or to
+  write a backup for identical bytes.
+- A verification command's inactivity window follows the profile
+  (`[verification] command_timeout_ms`, default 60 s) through
+  `Policy::verification_timeout` (ADR 0065). A repository whose own check is
+  slow to start can widen it without patching the host.
+- The output caps are named after what they hold (`STORED_TOOL_OUTPUT_CHARS`,
+  `STORED_THINKING_CHARS`, `UI_PREVIEW_BYTES`); values unchanged.
 
 ### Evidence
 
+- The skip-list divergence reproduced as `vendor/go.mod` reported as a project
+  root; `a_dependency_tree_is_not_discovered_as_a_project` covers it.
+- `a_walk_skips_output_and_dependencies_but_not_source`,
+  `a_budget_counts_entries_and_then_refuses_every_thread`,
+  `a_check_command_dies_at_the_profile_window`,
+  `verification_command_timeout_defaults_to_a_minute_and_follows_the_profile`,
+  `an_edit_that_reached_its_target_already_writes_nothing`,
+  `an_edit_of_a_snippet_that_is_absent_fails` and
+  `multi_edit_skips_an_edit_that_is_already_reached` pass; both suites are
+  green.
 - A live `deepseek-flash` turn failed after 667 s with `invalid tool
   arguments: expected value at line 1 column 13`. The new tests
   `a_malformed_tool_call_is_retried_with_a_correction`,

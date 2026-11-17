@@ -1,6 +1,7 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 use keel_core::{
     CompactionStep, ContextRecipe, InteractionPolicy, KernelError, MemoryMode, MemoryPolicy,
@@ -77,6 +78,10 @@ struct ToolsSection {
 #[serde(deny_unknown_fields)]
 struct VerificationSection {
     mode: String,
+    /// Inactivity window for one verification command, in milliseconds. Absent
+    /// means the kernel default of sixty seconds.
+    #[serde(default = "default_verification_command_timeout_ms")]
+    command_timeout_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -118,6 +123,10 @@ fn default_max_output_tokens() -> u32 {
 
 fn default_context_window() -> u32 {
     128_000
+}
+
+fn default_verification_command_timeout_ms() -> u64 {
+    60_000
 }
 
 fn default_interaction_timeout_ms() -> u64 {
@@ -211,6 +220,7 @@ pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, Ker
 
     let permission_level = parse_permission_level(&file.permission.level)?;
     let verification = parse_verification_mode(&file.verification.mode)?;
+    let verification_timeout = Duration::from_millis(file.verification.command_timeout_ms.max(1));
     let compaction = parse_compaction(&file.context.compaction)?;
     let interaction = parse_interaction(&file.interaction)?;
 
@@ -247,6 +257,7 @@ pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, Ker
             recall_limit: 8,
         },
         permission_level,
+        verification_timeout,
         model_route: ModelRoute {
             provider: file.model.provider,
             model: file.model.model,

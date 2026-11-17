@@ -35,6 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         thinking_budget: 0,
         verification: VerificationMode::None,
+        verification_timeout: Duration::from_secs(60),
         memory: MemoryPolicy {
             mode: MemoryMode::Off,
             promotion: PromotionMode::Strict,

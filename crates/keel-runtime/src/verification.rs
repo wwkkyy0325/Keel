@@ -15,12 +15,15 @@ use crate::calculator;
 use crate::command::{self, CommandSpec};
 
 const MAX_HASH_FILE_BYTES: u64 = 16 * 1024 * 1024;
-const COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
+/// Inactivity window of one check command when the profile does not widen it.
+const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Runs acceptance items against a workspace root.
 pub struct AcceptanceVerifier {
     root: PathBuf,
     allowlist: Vec<String>,
+    /// Inactivity window per command, never a wall-clock limit.
+    command_timeout: Duration,
 }
 
 impl AcceptanceVerifier {
@@ -28,7 +31,15 @@ impl AcceptanceVerifier {
         Self {
             root: root.into(),
             allowlist: command::coding_allowlist(),
+            command_timeout: DEFAULT_COMMAND_TIMEOUT,
         }
+    }
+
+    /// Uses the profile's own window for a check command. A hang still dies;
+    /// a slow first start has as long as the profile allows.
+    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
+        self.command_timeout = timeout;
+        self
     }
 
     /// Verifies every item and summarizes the required failures. A cancelled
@@ -162,7 +173,7 @@ impl AcceptanceVerifier {
             program,
             args,
             cwd: &self.root,
-            timeout: COMMAND_TIMEOUT,
+            timeout: self.command_timeout,
             max_duration: None,
         };
         let started = std::time::Instant::now();

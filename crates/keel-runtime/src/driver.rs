@@ -27,7 +27,7 @@ use crate::permission::PermissionEngine;
 use crate::registry::ToolRegistry;
 use crate::summarizer::{
     clip_to_tokens, memo_budget, split_segment_memo, transcript_text, trim_to_budget, Summarizer,
-    MEMO_BUDGET_FLOOR, MIN_TRANSCRIPT_TOKENS, SUMMARY_INPUT_MARGIN,
+    MEMO_BUDGET_MIN_TOKENS, MIN_TRANSCRIPT_TOKENS, SUMMARY_INPUT_MARGIN,
 };
 use crate::summary::{compact_args, summarize_output};
 use crate::verification::AcceptanceVerifier;
@@ -876,7 +876,7 @@ impl<M: ModelProvider> TurnDriver<M> {
                     level >= PressureLevel::Orange
                 };
                 let budget = if compact {
-                    (memo_budget(recipe.budget_tokens) / 2).max(MEMO_BUDGET_FLOOR)
+                    (memo_budget(recipe.budget_tokens) / 2).max(MEMO_BUDGET_MIN_TOKENS)
                 } else {
                     memo_budget(recipe.budget_tokens)
                 };
@@ -1972,7 +1972,8 @@ impl<M: ModelProvider> TurnDriver<M> {
                             turn_id,
                             checks: items.len() as u32,
                         });
-                        let verifier = AcceptanceVerifier::new(&self.workspace_root);
+                        let verifier = AcceptanceVerifier::new(&self.workspace_root)
+                            .with_command_timeout(self.policy.verification_timeout());
                         let report = verifier.verify(&items, cancel).await;
                         if cancel.is_cancelled() {
                             return Err(KernelError::Cancelled { stage: "verify" });

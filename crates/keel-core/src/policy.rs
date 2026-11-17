@@ -1,3 +1,5 @@
+use std::time::Duration;
+
 use crate::tool::ToolSchema;
 
 /// Model role used for routing.
@@ -123,6 +125,13 @@ pub trait Policy: Send + Sync {
     fn context_recipe(&self) -> ContextRecipe;
     fn thinking_budget(&self) -> u32;
     fn verification_mode(&self) -> VerificationMode;
+    /// Inactivity window for one command an acceptance check runs. It is not a
+    /// wall-clock limit: a suite that keeps printing is never cut off, a silent
+    /// hang is. A profile widens it for a repository whose own check is slow to
+    /// start; the default of one minute is the verification default.
+    fn verification_timeout(&self) -> Duration {
+        Duration::from_secs(60)
+    }
     fn memory_policy(&self) -> MemoryPolicy;
     fn model_route(&self, role: ModelRole) -> ModelRoute;
     fn before_commit(&self, ctx: &CommitCtx<'_>) -> CommitDecision;

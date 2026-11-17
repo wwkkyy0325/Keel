@@ -312,3 +312,49 @@ async fn human_and_unverifiable_items_remain_unverified() {
     assert_eq!(report.evidence[0].outcome, EvidenceOutcome::Unverified);
     assert_eq!(report.evidence[1].outcome, EvidenceOutcome::Unverified);
 }
+
+/// The sleeping side of `a_check_command_dies_at_the_profile_window`: the
+/// verifier starts this binary as an allowlisted copy and stops it there.
+#[test]
+#[ignore = "started by the timeout probe, not by the suite"]
+fn a_sleeping_check() {
+    std::thread::sleep(std::time::Duration::from_secs(30));
+}
+
+#[tokio::test]
+async fn a_check_command_dies_at_the_profile_window() {
+    let dir = tempfile::tempdir().unwrap();
+    let program = dir.path().join(interpreter_name());
+    std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let verifier =
+        AcceptanceVerifier::new(root).with_command_timeout(std::time::Duration::from_millis(300));
+    let items = vec![item(
+        "slow",
+        true,
+        VerifySpec::Test {
+            program: program.to_string_lossy().into_owned(),
+            args: vec![
+                "--ignored".to_owned(),
+                "--exact".to_owned(),
+                "a_sleeping_check".to_owned(),
+            ],
+        },
+    )];
+
+    let started = std::time::Instant::now();
+    let report = verifier.verify(&items, &CancelToken::new()).await;
+    let elapsed = started.elapsed();
+
+    assert_eq!(report.required_failed, vec!["slow".to_owned()]);
+    assert_eq!(report.evidence[0].outcome, EvidenceOutcome::Failed);
+    assert!(
+        report.evidence[0].detail.contains("exceeded"),
+        "{}",
+        report.evidence[0].detail
+    );
+    assert!(
+        elapsed < std::time::Duration::from_secs(10),
+        "the window stopped the check: {elapsed:?}"
+    );
+}

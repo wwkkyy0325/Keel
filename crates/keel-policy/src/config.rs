@@ -16,6 +16,9 @@ pub struct RuntimeConfig {
     pub context: ContextRecipe,
     pub thinking_budget: u32,
     pub verification: VerificationMode,
+    /// Inactivity window for one acceptance-check command, from
+    /// `[verification] command_timeout_ms`.
+    pub verification_timeout: Duration,
     pub memory: MemoryPolicy,
     pub permission_level: keel_core::PermissionLevel,
     pub model_route: ModelRoute,
@@ -83,6 +86,10 @@ impl Policy for RuntimeConfig {
 
     fn verification_mode(&self) -> VerificationMode {
         self.verification.clone()
+    }
+
+    fn verification_timeout(&self) -> Duration {
+        self.verification_timeout
     }
 
     fn memory_policy(&self) -> MemoryPolicy {
