@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use keel_core::{
@@ -704,6 +705,71 @@ const MAX_SEARCH_LINE_CHARS: usize = 240;
 const MAX_SEARCH_OUTPUT_BYTES: usize = 32 * 1024;
 const MAX_SEARCH_CONTEXT: usize = 5;
 
+/// How much work one workspace walk may do before it gives up.
+///
+/// A result cap does not bound work: a pattern with no match visits the whole
+/// tree, and a root outside the project visits the home directory. Two hundred
+/// thousand entries is more than any project's source tree and five seconds is
+/// longer than a search should take, so hitting either means the root is not a
+/// project. The walk says so instead of returning silently.
+const MAX_VISITED_ENTRIES: usize = 200_000;
+const MAX_WALK_TIME: Duration = Duration::from_secs(5);
+
+/// What one walk did before it stopped.
+#[derive(Debug, Clone, Copy, Default)]
+struct WalkOutcome {
+    visited: usize,
+    exhausted: bool,
+}
+
+/// Counts the entries one walk touches, across all of its threads.
+struct WalkBudget {
+    entries: usize,
+    time: Duration,
+    started: Instant,
+    visited: AtomicUsize,
+    spent: AtomicBool,
+}
+
+impl WalkBudget {
+    fn new(entries: usize, time: Duration) -> Self {
+        Self {
+            entries,
+            time,
+            started: Instant::now(),
+            visited: AtomicUsize::new(0),
+            spent: AtomicBool::new(false),
+        }
+    }
+
+    /// Counts one entry. False once the walk must stop, here and everywhere
+    /// else: the parallel walker asks this from several threads.
+    fn spend(&self) -> bool {
+        if self.spent.load(Ordering::Relaxed) {
+            return false;
+        }
+        let visited = self.visited.fetch_add(1, Ordering::Relaxed) + 1;
+        if visited > self.entries || self.started.elapsed() > self.time {
+            self.spent.store(true, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn outcome(&self) -> WalkOutcome {
+        WalkOutcome {
+            visited: self.visited.load(Ordering::Relaxed).min(self.entries),
+            exhausted: self.spent.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Default for WalkBudget {
+    fn default() -> Self {
+        Self::new(MAX_VISITED_ENTRIES, MAX_WALK_TIME)
+    }
+}
+
 struct SearchMatch {
     path: String,
     line: usize,
@@ -1074,7 +1140,7 @@ impl Tool for CodeSearchTool {
             let scanned = std::sync::atomic::AtomicUsize::new(0);
             let truncated = std::sync::atomic::AtomicBool::new(false);
             let cancelled = std::sync::atomic::AtomicBool::new(false);
-            walk_workspace_parallel(&root, &|entry_path: &Path| {
+            let walked = walk_workspace_parallel(&root, &|entry_path: &Path| {
                 if cancel.is_cancelled() {
                     cancelled.store(true, std::sync::atomic::Ordering::Relaxed);
                     return false;
@@ -1187,10 +1253,11 @@ impl Tool for CodeSearchTool {
                 truncated.load(std::sync::atomic::Ordering::Relaxed),
                 cancelled.load(std::sync::atomic::Ordering::Relaxed),
                 skipped,
+                walked,
             )
         })
         .await;
-        let (mut matches, truncated, cancelled, skipped) = match search {
+        let (mut matches, truncated, cancelled, skipped, walked) = match search {
             Ok(result) => result,
             Err(_) => {
                 return ToolResult::failure(
@@ -1228,6 +1295,12 @@ impl Tool for CodeSearchTool {
         }
         if truncated {
             output.push_str(&format!("\n... stopped after {limit} matches"));
+        }
+        if walked.exhausted {
+            output.push_str(&format!(
+                "\n... stopped after {} entries visited",
+                walked.visited
+            ));
         } else if output_truncated {
             output.push_str("\n... output truncated at the byte limit");
         }
@@ -1366,7 +1439,7 @@ impl Tool for GlobTool {
             let mut found: Vec<(std::time::SystemTime, String)> = Vec::new();
             let mut overflow = false;
             let mut cancelled = false;
-            walk_workspace(&root, |entry_path| {
+            let walked = walk_workspace(&root, |entry_path| {
                 if cancel.is_cancelled() {
                     cancelled = true;
                     return false;
@@ -1397,10 +1470,10 @@ impl Tool for GlobTool {
                 }
                 true
             });
-            (found, overflow, cancelled)
+            (found, overflow, cancelled, walked)
         })
         .await;
-        let (mut found, overflow, cancelled) = match walk {
+        let (mut found, overflow, cancelled, walked) = match walk {
             Ok(result) => result,
             Err(_) => {
                 return ToolResult::failure(
@@ -1428,6 +1501,12 @@ impl Tool for GlobTool {
         if truncated {
             output.push_str(&format!("\n... stopped after {limit} files"));
         }
+        if walked.exhausted {
+            output.push_str(&format!(
+                "\n... stopped after {} entries visited",
+                walked.visited
+            ));
+        }
         ToolResult::success(ctx.call_id, "glob", output)
     }
 }
@@ -1449,7 +1528,14 @@ fn match_segments(pattern: &[&str], parts: &[&str]) -> bool {
     !parts.is_empty() && wildcard_match(head, parts[0]) && match_segments(rest, &parts[1..])
 }
 
-fn is_skipped_directory(path: &Path) -> bool {
+/// Directory names a workspace walk never descends into.
+///
+/// This is the single owner of "build output, cache, or somebody else's
+/// dependency". `.gitignore`, `.ignore` and the global git excludes already
+/// cover most of these inside a repository; the list is the fallback for a
+/// workspace without one. A project that keeps `vendor/` under version
+/// control still reads it with `read_file`; only the walk skips it.
+pub fn is_skipped_directory(path: &Path) -> bool {
     matches!(
         path.file_name().and_then(|name| name.to_str()),
         Some(
@@ -1464,10 +1550,13 @@ fn is_skipped_directory(path: &Path) -> bool {
                 | "vendor"
                 | ".venv"
                 | "venv"
+                | "site-packages"
+                | "__pypackages__"
                 | "__pycache__"
                 | ".pytest_cache"
                 | ".mypy_cache"
                 | ".ruff_cache"
+                | ".cache"
                 | ".svelte-kit"
                 | ".next"
                 | ".turbo"
@@ -1499,7 +1588,16 @@ fn workspace_walk(root: &Path) -> ignore::WalkBuilder {
 /// Visits each regular file under `root`, skipping build directories and
 /// honouring `.gitignore`, `.ignore` and global git excludes. The visitor
 /// returns false to stop the walk.
-fn walk_workspace<F>(root: &Path, mut visit: F)
+fn walk_workspace<F>(root: &Path, visit: F) -> WalkOutcome
+where
+    F: FnMut(&Path) -> bool,
+{
+    walk_workspace_with(root, WalkBudget::default(), visit)
+}
+
+/// `walk_workspace` with an explicit budget, so a test can run out of one
+/// without creating two hundred thousand files.
+fn walk_workspace_with<F>(root: &Path, budget: WalkBudget, mut visit: F) -> WalkOutcome
 where
     F: FnMut(&Path) -> bool,
 {
@@ -1507,6 +1605,9 @@ where
         let Ok(entry) = result else {
             continue;
         };
+        if !budget.spend() {
+            break;
+        }
         if entry
             .file_type()
             .is_some_and(|file_type| file_type.is_file())
@@ -1515,6 +1616,7 @@ where
             break;
         }
     }
+    budget.outcome()
 }
 
 /// The same walk spread over every available core. The visitor runs on several
@@ -1522,15 +1624,20 @@ where
 /// false stops the thread that made that call, and the others stop on their
 /// next file. A whole-tree search was the one operation that pinned a single
 /// core for the length of the scan.
-fn walk_workspace_parallel<F>(root: &Path, visit: &F)
+fn walk_workspace_parallel<F>(root: &Path, visit: &F) -> WalkOutcome
 where
     F: Fn(&Path) -> bool + Sync,
 {
+    let budget = Arc::new(WalkBudget::default());
     workspace_walk(root).build_parallel().run(|| {
-        Box::new(|result: Result<ignore::DirEntry, ignore::Error>| {
+        let budget = Arc::clone(&budget);
+        Box::new(move |result: Result<ignore::DirEntry, ignore::Error>| {
             let Ok(entry) = result else {
                 return ignore::WalkState::Continue;
             };
+            if !budget.spend() {
+                return ignore::WalkState::Quit;
+            }
             if !entry
                 .file_type()
                 .is_some_and(|file_type| file_type.is_file())
@@ -1544,6 +1651,7 @@ where
             }
         })
     });
+    budget.outcome()
 }
 
 /// A glob without a separator matches the file name; one with a separator
@@ -2024,7 +2132,8 @@ impl Tool for EditFileTool {
             name: "edit_file".to_owned(),
             description: "Replace an exact snippet in a UTF-8 text file. The match is literal; \
                           by default the snippet must occur exactly once. Set replace_all to \
-                          replace every occurrence."
+                          replace every occurrence. If the file already contains the target \
+                          text, the call succeeds and writes nothing."
                 .to_owned(),
             risk: RiskLevel::Mutating,
             params: vec![
@@ -2085,13 +2194,6 @@ impl Tool for EditFileTool {
                 ToolError::invalid_arguments("`old` must not be empty"),
             );
         }
-        if old == new {
-            return ToolResult::failure(
-                ctx.call_id,
-                "edit_file",
-                ToolError::invalid_arguments("`old` and `new` are identical"),
-            );
-        }
         let replace_all = match args.get("replace_all") {
             None => false,
             Some(ArgValue::Boolean(value)) => *value,
@@ -2133,10 +2235,13 @@ impl Tool for EditFileTool {
                 )
             }
             Err(EditError::Unchanged) => {
-                return ToolResult::failure(
+                return ToolResult::success(
                     ctx.call_id,
                     "edit_file",
-                    ToolError::invalid_arguments("`old` and `new` are identical"),
+                    format!(
+                        "{} already contains the target text; nothing was written",
+                        resolved.display()
+                    ),
                 )
             }
             Err(EditError::Missing) => {
@@ -2189,6 +2294,8 @@ impl Tool for EditFileTool {
 
 enum EditError {
     Empty,
+    /// The snippet is in the file and `new` asks for what is already there.
+    /// The caller may treat this as success: the target state is reached.
     Unchanged,
     Missing,
     Ambiguous(usize),
@@ -2205,9 +2312,6 @@ fn apply_edit(
 ) -> Result<(String, usize, bool), EditError> {
     if old.is_empty() {
         return Err(EditError::Empty);
-    }
-    if old == new {
-        return Err(EditError::Unchanged);
     }
     let eol = if content.contains("\r\n") {
         "\r\n"
@@ -2231,12 +2335,15 @@ fn apply_edit(
     if matches == 0 {
         return Err(EditError::Missing);
     }
-    if matches > 1 && !replace_all {
-        return Err(EditError::Ambiguous(matches));
-    }
+    // A snippet that is present and whose replacement is itself is a no-op,
+    // whatever the match count: the target state is reached. This is checked
+    // before ambiguity for that reason.
     let replacement = with_line_ending(new, eol);
     if needle.as_ref() == replacement {
         return Err(EditError::Unchanged);
+    }
+    if matches > 1 && !replace_all {
+        return Err(EditError::Ambiguous(matches));
     }
     let edited = if replace_all {
         content.replace(needle.as_ref(), &replacement)
@@ -2473,15 +2580,7 @@ impl Tool for MultiEditTool {
                         )),
                     )
                 }
-                Err(EditError::Unchanged) => {
-                    return ToolResult::failure(
-                        ctx.call_id,
-                        "multi_edit",
-                        ToolError::invalid_arguments(format!(
-                            "edit {position}: `old` and `new` are identical"
-                        )),
-                    )
-                }
+                Err(EditError::Unchanged) => continue,
                 Err(EditError::Missing) => {
                     return ToolResult::failure(
                         ctx.call_id,
@@ -2504,6 +2603,17 @@ impl Tool for MultiEditTool {
                     )
                 }
             }
+        }
+
+        if replaced == 0 {
+            return ToolResult::success(
+                ctx.call_id,
+                "multi_edit",
+                format!(
+                    "{} already contains every target text; nothing was written",
+                    resolved.display()
+                ),
+            );
         }
 
         let entry = match self.trash.backup(&resolved).await {
@@ -2732,16 +2842,7 @@ impl Tool for ApplyEditsTool {
                         )),
                     )
                 }
-                Err(EditError::Unchanged) => {
-                    return ToolResult::failure(
-                        ctx.call_id,
-                        "apply_edits",
-                        ToolError::invalid_arguments(format!(
-                            "edit {}: `old` and `new` are identical",
-                            index + 1
-                        )),
-                    )
-                }
+                Err(EditError::Unchanged) => continue,
                 Err(EditError::Missing) => {
                     return ToolResult::failure(
                         ctx.call_id,
@@ -3815,6 +3916,102 @@ mod file_tool_tests {
         assert!(content(&by_name).contains("README.md"));
     }
 
+    #[tokio::test]
+    async fn an_edit_that_reached_its_target_already_writes_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let store = trash(dir.path());
+        let tool = EditFileTool::new(store.clone());
+
+        let result = tool
+            .call(
+                args(&[("path", "notes.txt"), ("old", "two"), ("new", "two")]),
+                &ctx(dir.path()),
+            )
+            .await;
+
+        assert!(
+            content(&result).contains("already contains the target text"),
+            "{}",
+            content(&result)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+        assert!(
+            store.list(10).await.unwrap().is_empty(),
+            "a no-op edit takes no backup"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_edit_of_a_snippet_that_is_absent_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\ntwo\n").unwrap();
+        let tool = EditFileTool::new(trash(dir.path()));
+
+        let result = tool
+            .call(
+                args(&[("path", "notes.txt"), ("old", "three"), ("new", "THREE")]),
+                &ctx(dir.path()),
+            )
+            .await;
+
+        let error = result.error().expect("a missing snippet is a failure");
+        assert_eq!(error.code, keel_core::ErrorCode::NotFound);
+        assert!(
+            error.message.contains("snippet not found"),
+            "{}",
+            error.message
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    }
+
+    #[tokio::test]
+    async fn multi_edit_skips_an_edit_that_is_already_reached() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "alpha\nbeta\n").unwrap();
+        let ledger = ReadLedger::new();
+        let reader = ReadFileTool::new().with_ledger(ledger.clone());
+        reader
+            .call(args(&[("path", "notes.txt")]), &ctx(dir.path()))
+            .await;
+        let store = trash(dir.path());
+        let tool = MultiEditTool::new(store.clone()).with_ledger(ledger);
+
+        let mixed = tool
+            .call(
+                list_args("notes.txt", &["alpha", "beta"], &["ALPHA", "beta"]),
+                &ctx(dir.path()),
+            )
+            .await;
+        assert!(
+            content(&mixed).contains("1 replacement(s) across 2 edit(s)"),
+            "{}",
+            content(&mixed)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ALPHA\nbeta\n");
+
+        let unchanged = tool
+            .call(
+                list_args("notes.txt", &["ALPHA", "beta"], &["ALPHA", "beta"]),
+                &ctx(dir.path()),
+            )
+            .await;
+        assert!(
+            content(&unchanged).contains("already contains every target text"),
+            "{}",
+            content(&unchanged)
+        );
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "ALPHA\nbeta\n");
+        assert_eq!(
+            store.list(10).await.unwrap().len(),
+            1,
+            "only the mixed edit took a backup"
+        );
+    }
+
     fn list_args(path: &str, olds: &[&str], news: &[&str]) -> ToolArgs {
         let mut args = ToolArgs::new();
         args.insert("path", ArgValue::String(path.to_owned()));
@@ -3983,5 +4180,57 @@ mod file_tool_tests {
 
         assert!(content(&result).contains("2 replacement"));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "y\ny\n");
+    }
+}
+
+#[cfg(test)]
+mod walk_budget_tests {
+    use super::*;
+
+    #[test]
+    fn a_budget_counts_entries_and_then_refuses_every_thread() {
+        let budget = WalkBudget::new(2, Duration::from_secs(60));
+
+        assert!(budget.spend(), "the first entry fits");
+        assert!(budget.spend(), "the second entry fits");
+        assert!(!budget.spend(), "the third entry is over budget");
+        assert!(!budget.spend(), "and the budget stays spent");
+
+        let outcome = budget.outcome();
+        assert!(outcome.exhausted);
+        assert_eq!(outcome.visited, 2);
+    }
+
+    #[test]
+    fn a_walk_that_runs_out_of_time_visits_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        let mut visited = 0usize;
+
+        let outcome =
+            walk_workspace_with(dir.path(), WalkBudget::new(1_000, Duration::ZERO), |_| {
+                visited += 1;
+                true
+            });
+
+        assert!(outcome.exhausted, "a zero time budget is already spent");
+        assert_eq!(visited, 0, "no file is read after the budget is gone");
+    }
+
+    #[test]
+    fn a_walk_within_budget_reports_every_entry() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("a.txt"), "x").unwrap();
+        std::fs::write(dir.path().join("b.txt"), "x").unwrap();
+        let mut visited = 0usize;
+
+        let outcome = walk_workspace_with(dir.path(), WalkBudget::default(), |_| {
+            visited += 1;
+            true
+        });
+
+        assert!(!outcome.exhausted);
+        assert_eq!(visited, 2);
+        assert_eq!(outcome.visited, 2 + 1, "the directory itself is counted");
     }
 }

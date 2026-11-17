@@ -590,9 +590,11 @@ async fn confine_path(root: &Path, path: &Path) -> Result<PathBuf, ToolError> {
     Ok(simplify_path(resolved))
 }
 
-/// Bytes of tool output kept for a live UI. The field is skipped during
-/// serialization, so the preview never reaches the persisted event stream.
-const OUTPUT_PREVIEW_BYTES: usize = 4 * 1024;
+/// Bytes of tool output kept for the host's live view. The field is skipped
+/// during serialization, so the preview never reaches the persisted event
+/// stream, and it is not what the model sees either: context assembly keeps
+/// `summary::TOOL_HEAD_CHARS` and `summary::TOOL_TAIL_CHARS` of its own.
+const UI_PREVIEW_BYTES: usize = 4 * 1024;
 
 fn preview_of(result: &ToolResult) -> Option<String> {
     let text = match result.content() {
@@ -603,10 +605,10 @@ fn preview_of(result: &ToolResult) -> Option<String> {
         return None;
     }
     let redacted = redact_secrets(text);
-    if redacted.len() <= OUTPUT_PREVIEW_BYTES {
+    if redacted.len() <= UI_PREVIEW_BYTES {
         return Some(redacted);
     }
-    let mut end = OUTPUT_PREVIEW_BYTES;
+    let mut end = UI_PREVIEW_BYTES;
     while end > 0 && !redacted.is_char_boundary(end) {
         end -= 1;
     }

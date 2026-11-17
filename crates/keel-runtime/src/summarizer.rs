@@ -12,10 +12,10 @@ use keel_core::{
     ModelProvider, ModelRequest, ModelRoute, ReasoningLevel, TokenUsage,
 };
 
-/// Lower bound for the summary budget.
-pub const MEMO_BUDGET_FLOOR: u32 = 256;
-/// Upper bound for the summary budget.
-pub const MEMO_BUDGET_CEILING: u32 = 4096;
+/// Smallest summary budget, in tokens. Even a short session keeps a memo.
+pub const MEMO_BUDGET_MIN_TOKENS: u32 = 256;
+/// Largest summary budget, in tokens.
+pub const MEMO_BUDGET_MAX_TOKENS: u32 = 4096;
 /// Room left for the summary prompt and provider framing.
 pub const SUMMARY_INPUT_MARGIN: u32 = 1024;
 /// Minimum room reserved for the newest segment transcript.
@@ -67,7 +67,7 @@ pub fn split_segment_memo(text: &str) -> (Option<String>, String) {
 
 /// Summary budget for one session, scaled from the working set.
 pub fn memo_budget(working_set: u32) -> u32 {
-    (working_set / 10).clamp(MEMO_BUDGET_FLOOR, MEMO_BUDGET_CEILING)
+    (working_set / 10).clamp(MEMO_BUDGET_MIN_TOKENS, MEMO_BUDGET_MAX_TOKENS)
 }
 
 /// Minimum text a summary must carry before it may absorb a segment.
@@ -378,9 +378,9 @@ mod tests {
 
     #[test]
     fn the_budget_scales_with_the_working_set_and_stays_bounded() {
-        assert_eq!(memo_budget(1_000), MEMO_BUDGET_FLOOR);
+        assert_eq!(memo_budget(1_000), MEMO_BUDGET_MIN_TOKENS);
         assert_eq!(memo_budget(7_168), 716);
-        assert_eq!(memo_budget(200_000), MEMO_BUDGET_CEILING);
+        assert_eq!(memo_budget(200_000), MEMO_BUDGET_MAX_TOKENS);
     }
 
     #[test]

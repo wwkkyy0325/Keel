@@ -6,9 +6,9 @@ use keel_core::{
     AccessKind, ArgValue, CancelToken, ErrorCode, Tool, ToolArgs, ToolCallId, ToolCtx, TurnId,
 };
 use keel_runtime::{
-    ApplyEditsTool, CodeSearchTool, EditFileTool, GlobTool, ListDirTool, ListTrashTool,
-    LocalBackgroundTasks, LocalTrashStore, ReadFileTool, ReadLedger, RestoreFileTool, ShellTool,
-    TrashStore, WriteFileTool,
+    is_skipped_directory, ApplyEditsTool, CodeSearchTool, EditFileTool, GlobTool, ListDirTool,
+    ListTrashTool, LocalBackgroundTasks, LocalTrashStore, ReadFileTool, ReadLedger,
+    RestoreFileTool, ShellTool, TrashStore, WriteFileTool,
 };
 
 fn ctx(root: &Path) -> ToolCtx {
@@ -1136,4 +1136,33 @@ async fn code_search_keeps_path_order_when_threads_race() {
     sorted.sort_unstable();
     assert_eq!(paths, sorted, "results stay in path order: {content}");
     assert!(content.contains("stopped after 10 matches"), "{content}");
+}
+
+#[test]
+fn a_walk_skips_output_and_dependencies_but_not_source() {
+    let root = Path::new("/workspace");
+    for skipped in [
+        "target",
+        "node_modules",
+        "vendor",
+        "dist",
+        "build",
+        "coverage",
+        ".venv",
+        "site-packages",
+        "__pypackages__",
+        "__pycache__",
+        ".cache",
+    ] {
+        assert!(
+            is_skipped_directory(&root.join(skipped)),
+            "{skipped} is build output, a cache or a dependency"
+        );
+    }
+    for kept in ["src", "tests", "docs", "kits", "scripts"] {
+        assert!(
+            !is_skipped_directory(&root.join(kept)),
+            "{kept} holds the project's own source"
+        );
+    }
 }
