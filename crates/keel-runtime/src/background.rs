@@ -31,6 +31,9 @@ pub struct BackgroundResult {
     pub output_path: PathBuf,
     /// Last lines of the output, bounded.
     pub tail: String,
+    /// The user asked to stop this command before it exited. The model is told
+    /// so, because a stop is not a failure it should retry.
+    pub stopped: bool,
 }
 
 /// The kernel's view: start a command and drain the ones that finished.
@@ -56,6 +59,9 @@ struct Running {
     ended_ms: Option<u64>,
     output: PathBuf,
     max_duration: Option<Duration>,
+    /// Set by `stop`. Kept after the exit so a row and the model can tell a
+    /// user stop from a crash.
+    stopped: bool,
 }
 
 impl Running {
@@ -92,6 +98,9 @@ pub struct BackgroundSnapshot {
     /// Runtime in milliseconds. Frozen at the exit, not the poll.
     pub duration_ms: u64,
     pub output_path: String,
+    /// The user asked to stop it. While it still runs, a host shows
+    /// "stopping" and stops offering the control.
+    pub stopped: bool,
 }
 
 /// Local backend: one OS process per task, output in `outputs`.
@@ -171,6 +180,12 @@ impl LocalBackgroundTasks {
             return false;
         }
         command::kill_tree(task.pid);
+        // The kill is a group SIGKILL, so the exit is imminent; reaping it here
+        // keeps the next poll from showing a row that is already gone.
+        task.stopped = true;
+        if matches!(task.child.try_wait(), Ok(Some(_))) {
+            task.finish();
+        }
         true
     }
 
@@ -197,6 +212,7 @@ impl LocalBackgroundTasks {
                     program: task.program.clone(),
                     command: task.command.clone(),
                     pid: task.pid,
+                    stopped: task.stopped,
                     running,
                     exit_code,
                     duration_ms: task.runtime_ms(),
@@ -237,6 +253,7 @@ impl BackgroundTasks for LocalBackgroundTasks {
             ended_ms: None,
             output: output.clone(),
             max_duration: spec.max_duration,
+            stopped: false,
         });
         if let Some(events) = &self.events {
             events.append(Event::BackgroundStarted {
@@ -298,6 +315,7 @@ impl BackgroundTasks for LocalBackgroundTasks {
                 finished.push(BackgroundResult {
                     id: format!("bg-{}", task.id),
                     program: task.program,
+                    stopped: task.stopped,
                     exit_code,
                     duration_ms,
                     tail,
@@ -330,6 +348,7 @@ impl Drop for LocalBackgroundTasks {
                         output_path: task.output.display().to_string(),
                         exit_code: None,
                         duration_ms: task.runtime_ms(),
+                        stopped: task.stopped,
                     });
                 }
             }
@@ -431,6 +450,10 @@ mod tests {
 
         assert!(tasks.stop("bg-1"));
         assert!(!tasks.stop("bg-9"), "an unknown handle is refused");
+        // The row must say the user stopped it, before and after the exit: a
+        // stop and a crash look the same in an exit code alone.
+        let stopped_row = tasks.snapshot().remove(0);
+        assert!(stopped_row.stopped);
 
         let mut results = Vec::new();
         for _ in 0..100 {
@@ -441,6 +464,7 @@ mod tests {
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(results.len(), 1);
+        assert!(results[0].stopped, "a stopped command reports the stop");
         assert_ne!(results[0].exit_code, Some(0));
         assert_eq!(tasks.running(), 0);
     }

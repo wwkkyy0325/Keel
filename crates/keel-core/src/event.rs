@@ -302,6 +302,9 @@ pub enum Event {
         output_path: String,
         exit_code: Option<i32>,
         duration_ms: u64,
+        /// The user stopped it before it exited. A stop is not a failure, so a
+        /// host shows it as stopped rather than red.
+        stopped: bool,
     },
     TurnCancelled {
         turn_id: TurnId,

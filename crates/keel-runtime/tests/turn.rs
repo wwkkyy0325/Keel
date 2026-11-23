@@ -1994,6 +1994,7 @@ impl keel_runtime::BackgroundTasks for StaticBackground {
         vec![keel_runtime::BackgroundResult {
             id: "bg-9".to_owned(),
             program: "cargo".to_owned(),
+            stopped: false,
             exit_code: Some(0),
             duration_ms: 1200,
             output_path: std::path::PathBuf::from("bg-9.log"),

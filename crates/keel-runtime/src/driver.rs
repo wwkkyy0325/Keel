@@ -1164,15 +1164,22 @@ impl<M: ModelProvider> TurnDriver<M> {
                         output_path: result.output_path.display().to_string(),
                         exit_code: result.exit_code,
                         duration_ms: result.duration_ms,
+                        stopped: result.stopped,
                     });
                     let exit = result
                         .exit_code
                         .map(|code| code.to_string())
                         .unwrap_or_else(|| "terminated".to_owned());
+                    // A stop is a decision, not a failure: saying so keeps the
+                    // model from retrying what the user cancelled.
+                    let head = if result.stopped {
+                        format!("[background {} stopped by the user]", result.id)
+                    } else {
+                        format!("[background {} finished]", result.id)
+                    };
                     messages.push(Arc::new(Message::user(format!(
-                        "[background {} finished] {} exit code {exit} after {} ms; output: {}
+                        "{head} {} exit code {exit} after {} ms; output: {}
 {}",
-                        result.id,
                         result.program,
                         result.duration_ms,
                         result.output_path.display(),
