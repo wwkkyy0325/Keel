@@ -53,5 +53,5 @@ pub use tools::{
     GlobTool, ListDirTool, ListTrashTool, MakeDirTool, MoveFileTool, MultiEditTool, ReadFileTool,
     RestoreFileTool, ShellTool, TodoTool, WriteFileTool,
 };
-pub use trash::{LocalTrashStore, TrashEntry, TrashStore};
+pub use trash::{LocalTrashStore, PruneReport, Retention, TrashEntry, TrashStore};
 pub use verification::AcceptanceVerifier;

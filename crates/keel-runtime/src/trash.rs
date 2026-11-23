@@ -1,6 +1,7 @@
+use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use keel_core::{ErrorCode, ToolError};
@@ -54,6 +55,12 @@ pub trait TrashStore: Send + Sync {
             false,
         ))
     }
+
+    /// Drops versions the host no longer wants. The default keeps everything:
+    /// a backend that never heard of retention is not asked to guess.
+    async fn prune(&self, _retention: Retention) -> Result<PruneReport, ToolError> {
+        Ok(PruneReport::default())
+    }
 }
 
 /// Orders ids by their `millis-counter-name` prefix. A plain string sort
@@ -69,6 +76,34 @@ fn id_order(id: &str) -> (u128, u64) {
         .and_then(|part| part.parse::<u64>().ok())
         .unwrap_or(0);
     (millis, counter)
+}
+
+/// How much of the trash a host wants to keep.
+///
+/// A version is one backup of one original path. The trash is a second copy of
+/// the workspace, so it has to be bounded or it becomes a third: five versions
+/// per path is enough to undo a bad edit made twice, and thirty days is longer
+/// than a task runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Retention {
+    /// Versions kept for one original path. `0` keeps every version.
+    pub versions: usize,
+    /// Age at which a version is dropped whatever its rank. Zero keeps every
+    /// version regardless of age.
+    pub max_age: Duration,
+}
+
+impl Retention {
+    pub fn policy(versions: usize, max_age: Duration) -> Self {
+        Self { versions, max_age }
+    }
+}
+
+/// What a prune removed.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct PruneReport {
+    pub removed: usize,
+    pub bytes: u64,
 }
 
 /// Metadata stored next to a backup so a later process can find its original
@@ -284,6 +319,77 @@ impl TrashStore for LocalTrashStore {
     async fn find(&self, id: &str) -> Result<TrashEntry, ToolError> {
         self.read_meta(id).await
     }
+
+    async fn prune(&self, retention: Retention) -> Result<PruneReport, ToolError> {
+        if retention.versions == 0 && retention.max_age.is_zero() {
+            return Ok(PruneReport::default());
+        }
+        let dir = self.meta_dir();
+        let mut reader = match tokio::fs::read_dir(&dir).await {
+            Ok(reader) => reader,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(PruneReport::default())
+            }
+            Err(error) => return Err(ToolError::io(error.to_string())),
+        };
+        // Group by the path the entry came from: the count is per file, not
+        // per trash.
+        let mut by_original: BTreeMap<PathBuf, Vec<(String, PathBuf)>> = BTreeMap::new();
+        loop {
+            let entry = match reader.next_entry().await {
+                Ok(Some(entry)) => entry,
+                Ok(None) => break,
+                Err(error) => return Err(ToolError::io(error.to_string())),
+            };
+            let path = entry.path();
+            if path.extension().and_then(|extension| extension.to_str()) != Some("toml") {
+                continue;
+            }
+            let Some(id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+                continue;
+            };
+            let Ok(text) = tokio::fs::read_to_string(&path).await else {
+                continue;
+            };
+            let Ok(meta) = toml::from_str::<TrashMeta>(&text) else {
+                continue;
+            };
+            let stored = self.trash_dir().join(id);
+            if !stored.is_file() {
+                continue;
+            }
+            by_original
+                .entry(meta.original)
+                .or_default()
+                .push((id.to_owned(), stored));
+        }
+
+        let now = SystemTime::now();
+        let mut report = PruneReport::default();
+        for (_, mut versions) in by_original {
+            versions.sort_by_key(|(id, _)| std::cmp::Reverse(id_order(id)));
+            for (rank, (id, stored)) in versions.into_iter().enumerate() {
+                let metadata = tokio::fs::metadata(&stored).await.ok();
+                let over_count = retention.versions > 0 && rank >= retention.versions;
+                let too_old = !retention.max_age.is_zero()
+                    && metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.modified().ok())
+                        .and_then(|modified| now.duration_since(modified).ok())
+                        .is_some_and(|age| age > retention.max_age);
+                if !over_count && !too_old {
+                    continue;
+                }
+                let size = metadata.map(|metadata| metadata.len()).unwrap_or(0);
+                if tokio::fs::remove_file(&stored).await.is_ok() {
+                    let _ = tokio::fs::remove_file(dir.join(format!("{id}.toml"))).await;
+                    report.removed += 1;
+                    report.bytes += size;
+                }
+            }
+        }
+        Ok(report)
+    }
 }
 
 #[cfg(test)]
@@ -389,5 +495,91 @@ mod tests {
         std::fs::create_dir(&nested).unwrap();
         let store = LocalTrashStore::new(dir.path().to_path_buf());
         assert!(store.backup(&nested).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn prune_keeps_the_newest_versions_of_one_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("notes.txt");
+        let store = LocalTrashStore::new(dir.path().to_path_buf());
+        for version in 0..7 {
+            std::fs::write(&source, format!("v{version}")).unwrap();
+            store.backup(&source).await.unwrap();
+        }
+
+        let report = store
+            .prune(Retention::policy(5, Duration::ZERO))
+            .await
+            .unwrap();
+
+        assert_eq!(report.removed, 2);
+        let left = store.list(10).await.unwrap();
+        assert_eq!(left.len(), 5);
+        // Newest first, so the surviving copies are v6..v2.
+        assert_eq!(std::fs::read_to_string(&left[0].stored).unwrap(), "v6");
+        assert_eq!(std::fs::read_to_string(&left[4].stored).unwrap(), "v2");
+        // The metadata goes with the data, or the next list would report a
+        // missing file.
+        assert_eq!(
+            std::fs::read_dir(dir.path().join(".keel/trash/meta"))
+                .unwrap()
+                .count(),
+            5
+        );
+    }
+
+    #[tokio::test]
+    async fn prune_counts_each_original_path_separately() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LocalTrashStore::new(dir.path().to_path_buf());
+        for name in ["one.txt", "two.txt"] {
+            let source = dir.path().join(name);
+            for version in 0..3 {
+                std::fs::write(&source, format!("{name} v{version}")).unwrap();
+                store.backup(&source).await.unwrap();
+            }
+        }
+
+        let report = store
+            .prune(Retention::policy(2, Duration::ZERO))
+            .await
+            .unwrap();
+
+        assert_eq!(report.removed, 2);
+        assert_eq!(store.list(10).await.unwrap().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn prune_drops_a_version_older_than_the_age_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("notes.txt");
+        std::fs::write(&source, "old").unwrap();
+        let store = LocalTrashStore::new(dir.path().to_path_buf());
+        store.backup(&source).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let report = store
+            .prune(Retention::policy(0, Duration::from_millis(1)))
+            .await
+            .unwrap();
+
+        assert_eq!(report.removed, 1);
+        assert!(store.list(10).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn the_default_retention_keeps_everything() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("notes.txt");
+        let store = LocalTrashStore::new(dir.path().to_path_buf());
+        for version in 0..3 {
+            std::fs::write(&source, format!("v{version}")).unwrap();
+            store.backup(&source).await.unwrap();
+        }
+
+        let report = store.prune(Retention::default()).await.unwrap();
+
+        assert_eq!(report.removed, 0);
+        assert_eq!(store.list(10).await.unwrap().len(), 3);
     }
 }
