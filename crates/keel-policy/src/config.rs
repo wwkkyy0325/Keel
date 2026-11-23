@@ -17,8 +17,8 @@ pub struct RuntimeConfig {
     pub thinking_budget: u32,
     pub verification: VerificationMode,
     /// Inactivity window for one acceptance-check command, from
-    /// `[verification] command_timeout_ms`.
-    pub verification_timeout: Duration,
+    /// `[verification] idle_window_ms`.
+    pub verification_idle_window: Duration,
     pub memory: MemoryPolicy,
     pub permission_level: keel_core::PermissionLevel,
     pub model_route: ModelRoute,
@@ -47,9 +47,11 @@ impl RuntimeConfig {
         TurnLimits {
             max_model_calls: 500,
             max_tool_calls: self.tool_budget,
-            // Inactivity windows, not wall-clock limits: a command or stream
-            // that keeps producing output is not cut off.
-            tool_timeout: Duration::from_secs(300),
+            // Wall clock for one call, not an inactivity window: a command
+            // keeps running as long as it produces output, and its own
+            // `idle_window` covers silence. `turn_timeout` is the ceiling for
+            // the whole turn.
+            call_deadline: Duration::from_secs(300),
             turn_timeout: Duration::from_secs(24 * 60 * 60),
             // Cost scales with the working set, not the model's capacity:
             // about a hundred full-context rounds, never below a million
@@ -88,8 +90,8 @@ impl Policy for RuntimeConfig {
         self.verification.clone()
     }
 
-    fn verification_timeout(&self) -> Duration {
-        self.verification_timeout
+    fn verification_idle_window(&self) -> Duration {
+        self.verification_idle_window
     }
 
     fn memory_policy(&self) -> MemoryPolicy {
@@ -110,7 +112,10 @@ impl Policy for RuntimeConfig {
 pub struct TurnLimits {
     pub max_model_calls: u32,
     pub max_tool_calls: u32,
-    pub tool_timeout: Duration,
+    /// Wall clock for one tool call. The dispatcher stops a call that has not
+    /// answered by then; it is not an inactivity window, and a command that
+    /// keeps printing still dies here.
+    pub call_deadline: Duration,
     pub turn_timeout: Duration,
     /// Total input tokens this turn may spend. When it is reached the driver
     /// forces the final answer call; the limit is host-side and never appears

@@ -371,7 +371,7 @@ async fn a_read_only_tool_may_not_request_write_access() {
 }
 
 #[tokio::test]
-async fn tool_timeout_returns_a_timeout_error() {
+async fn call_deadline_returns_a_timeout_error() {
     let dir = tempfile::tempdir().unwrap();
     let registry = registry(vec![Arc::new(ProbeTool {
         name: "slow",
@@ -402,7 +402,7 @@ async fn tool_timeout_returns_a_timeout_error() {
     );
 }
 
-/// A tool that declares a larger ceiling than the session's tool timeout.
+/// A tool that declares a larger ceiling than the session's call deadline.
 struct PatientTool {
     delay: Duration,
 }
@@ -422,7 +422,7 @@ impl Tool for PatientTool {
         Ok(Vec::new())
     }
 
-    fn timeout(&self) -> Option<Duration> {
+    fn call_deadline(&self) -> Option<Duration> {
         Some(Duration::from_millis(500))
     }
 
@@ -433,7 +433,7 @@ impl Tool for PatientTool {
 }
 
 #[tokio::test]
-async fn a_tool_can_raise_its_timeout() {
+async fn a_tool_can_raise_its_deadline() {
     let dir = tempfile::tempdir().unwrap();
     let registry = registry(vec![Arc::new(PatientTool {
         delay: Duration::from_millis(100),

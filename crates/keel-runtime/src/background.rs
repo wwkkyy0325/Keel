@@ -410,7 +410,7 @@ mod tests {
             program: "python",
             args: &args,
             cwd: dir.path(),
-            timeout: Duration::from_secs(5),
+            idle_window: Duration::from_secs(5),
             max_duration: None,
         };
         let started = tasks.start(TurnId::new(1), &spec).unwrap();
@@ -442,7 +442,7 @@ mod tests {
             program: "python",
             args: &args,
             cwd: dir.path(),
-            timeout: Duration::from_secs(30),
+            idle_window: Duration::from_secs(30),
             max_duration: None,
         };
         tasks.start(TurnId::new(1), &spec).unwrap();
@@ -481,7 +481,7 @@ mod tests {
             program: "python",
             args: &args,
             cwd: dir.path(),
-            timeout: Duration::from_secs(5),
+            idle_window: Duration::from_secs(5),
             max_duration: None,
         };
         tasks.start(TurnId::new(1), &spec).unwrap();
@@ -524,7 +524,7 @@ mod tests {
             program: "python",
             args: &args,
             cwd: dir.path(),
-            timeout: Duration::from_secs(5),
+            idle_window: Duration::from_secs(5),
             max_duration: None,
         };
 
@@ -550,7 +550,7 @@ mod tests {
             program: "python",
             args: &args,
             cwd: dir.path(),
-            timeout: Duration::from_secs(5),
+            idle_window: Duration::from_secs(5),
             max_duration: None,
         };
         for _ in 0..LIMIT {
@@ -589,7 +589,7 @@ mod tests {
             program: "python",
             args: &args,
             cwd: dir.path(),
-            timeout: Duration::from_secs(5),
+            idle_window: Duration::from_secs(5),
             max_duration: None,
         };
         tasks.start(TurnId::new(1), &spec).unwrap();
@@ -617,7 +617,7 @@ mod tests {
             program: "python",
             args: &args,
             cwd: dir.path(),
-            timeout: Duration::from_secs(5),
+            idle_window: Duration::from_secs(5),
             max_duration: None,
         };
         tasks.start(TurnId::new(7), &spec).unwrap();

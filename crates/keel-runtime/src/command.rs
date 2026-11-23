@@ -53,8 +53,9 @@ pub struct CommandSpec<'a> {
     pub args: &'a [String],
     pub cwd: &'a Path,
     /// Inactivity window: the command is stopped after this long without
-    /// output, not this long after it started.
-    pub timeout: Duration,
+    /// output, not this long after it started. The dispatcher's `call_deadline`
+    /// is the other clock, and it is the one that caps total duration.
+    pub idle_window: Duration,
     /// Wall-clock limit for the whole command, if the caller set one. The
     /// inactivity window still applies; this caps a command that keeps
     /// printing.
@@ -148,7 +149,7 @@ pub fn read_only(program: &str, args: &[&str]) -> bool {
 /// [`HEAD_BYTES`] plus [`TAIL_BYTES`] per stream; a command that prints
 /// without end is discarded past those limits instead of being buffered.
 ///
-/// `spec.timeout` is an inactivity window: any byte on either stream resets
+/// `spec.idle_window` is an inactivity window: any byte on either stream resets
 /// it, so a long build or download is not cut off, while a silent hang is.
 pub async fn run(spec: CommandSpec<'_>, cancel: &CancelToken) -> Result<CommandOutput, ToolError> {
     if cancel.is_cancelled() {
@@ -158,7 +159,7 @@ pub async fn run(spec: CommandSpec<'_>, cancel: &CancelToken) -> Result<CommandO
     let mut child = spawn(&spec)?;
     let mut tree = TreeGuard::new(child.id());
     let started = Instant::now();
-    // `spec.timeout` is an inactivity window, not a wall-clock limit: a build
+    // `spec.idle_window` is an inactivity window, not a wall-clock limit: a build
     // or a download that keeps producing output is never cut off, while a
     // silent hang still dies. A hard cap bounds a command that prints forever.
     let last_output = Arc::new(AtomicU64::new(0));
@@ -196,16 +197,16 @@ pub async fn run(spec: CommandSpec<'_>, cancel: &CancelToken) -> Result<CommandO
                 let idle = Duration::from_millis(
                     started.elapsed().as_millis() as u64 - last_output.load(Ordering::Relaxed),
                 );
-                if idle >= spec.timeout {
-                    return Err(ToolError::timeout(spec.timeout));
+                if idle >= spec.idle_window {
+                    return Err(ToolError::idle_window(spec.idle_window));
                 }
                 if let Some(max) = spec.max_duration {
                     if started.elapsed() >= max {
-                        return Err(ToolError::timeout(max));
+                        return Err(ToolError::deadline(max));
                     }
                 }
                 if started.elapsed() >= HARD_TIMEOUT {
-                    return Err(ToolError::timeout(HARD_TIMEOUT));
+                    return Err(ToolError::deadline(HARD_TIMEOUT));
                 }
             }
         }

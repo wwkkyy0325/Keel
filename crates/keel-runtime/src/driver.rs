@@ -291,7 +291,7 @@ impl<M: ModelProvider> TurnDriver<M> {
             tools.clone(),
             config.events.clone(),
             config.permissions.clone(),
-            config.limits.tool_timeout,
+            config.limits.call_deadline,
         )
         .with_interactions(config.interactions.clone());
         let recipe = policy.context_recipe();
@@ -1981,7 +1981,7 @@ impl<M: ModelProvider> TurnDriver<M> {
                             checks: items.len() as u32,
                         });
                         let verifier = AcceptanceVerifier::new(&self.workspace_root)
-                            .with_command_timeout(self.policy.verification_timeout());
+                            .with_idle_window(self.policy.verification_idle_window());
                         let report = verifier.verify(&items, cancel).await;
                         if cancel.is_cancelled() {
                             return Err(KernelError::Cancelled { stage: "verify" });

@@ -328,11 +328,12 @@ pub trait Tool: Send + Sync {
         false
     }
 
-    /// A tool that legitimately runs longer than the session's tool timeout
+    /// A tool that legitimately runs longer than the session's call deadline
     /// may raise its own ceiling. The dispatcher enforces the larger of the
     /// two, so a call cannot exceed the configured limit unless the tool
-    /// declares that it needs to.
-    fn timeout(&self) -> Option<Duration> {
+    /// declares that it needs to. This is a wall clock, not an inactivity
+    /// window.
+    fn call_deadline(&self) -> Option<Duration> {
         None
     }
 

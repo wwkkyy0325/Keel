@@ -23,7 +23,7 @@ pub struct AcceptanceVerifier {
     root: PathBuf,
     allowlist: Vec<String>,
     /// Inactivity window per command, never a wall-clock limit.
-    command_timeout: Duration,
+    idle_window: Duration,
 }
 
 impl AcceptanceVerifier {
@@ -31,14 +31,14 @@ impl AcceptanceVerifier {
         Self {
             root: root.into(),
             allowlist: command::coding_allowlist(),
-            command_timeout: DEFAULT_COMMAND_TIMEOUT,
+            idle_window: DEFAULT_COMMAND_TIMEOUT,
         }
     }
 
     /// Uses the profile's own window for a check command. A hang still dies;
     /// a slow first start has as long as the profile allows.
-    pub fn with_command_timeout(mut self, timeout: Duration) -> Self {
-        self.command_timeout = timeout;
+    pub fn with_idle_window(mut self, timeout: Duration) -> Self {
+        self.idle_window = timeout;
         self
     }
 
@@ -173,7 +173,7 @@ impl AcceptanceVerifier {
             program,
             args,
             cwd: &self.root,
-            timeout: self.command_timeout,
+            idle_window: self.idle_window,
             max_duration: None,
         };
         let started = std::time::Instant::now();

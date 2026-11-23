@@ -149,7 +149,7 @@ fn probe_config() -> RuntimeConfig {
         },
         thinking_budget: 0,
         verification: VerificationMode::None,
-        verification_timeout: Duration::from_secs(60),
+        verification_idle_window: Duration::from_secs(60),
         memory: MemoryPolicy {
             mode: MemoryMode::Off,
             promotion: PromotionMode::Strict,
@@ -175,7 +175,7 @@ fn probe_limits() -> TurnLimits {
     TurnLimits {
         max_model_calls: 8,
         max_tool_calls: 8,
-        tool_timeout: Duration::from_secs(2),
+        call_deadline: Duration::from_secs(2),
         turn_timeout: Duration::from_secs(5),
         max_turn_input_tokens: u64::MAX,
     }

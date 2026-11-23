@@ -328,7 +328,7 @@ async fn a_check_command_dies_at_the_profile_window() {
     std::fs::copy(std::env::current_exe().unwrap(), &program).unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
     let verifier =
-        AcceptanceVerifier::new(root).with_command_timeout(std::time::Duration::from_millis(300));
+        AcceptanceVerifier::new(root).with_idle_window(std::time::Duration::from_millis(300));
     let items = vec![item(
         "slow",
         true,
@@ -349,7 +349,7 @@ async fn a_check_command_dies_at_the_profile_window() {
     assert_eq!(report.required_failed, vec!["slow".to_owned()]);
     assert_eq!(report.evidence[0].outcome, EvidenceOutcome::Failed);
     assert!(
-        report.evidence[0].detail.contains("exceeded"),
+        report.evidence[0].detail.contains("no output for 300 ms"),
         "{}",
         report.evidence[0].detail
     );

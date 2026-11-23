@@ -989,7 +989,7 @@ async fn list_trash_names_the_backups_and_their_paths() {
 }
 
 #[tokio::test]
-async fn shell_stops_at_its_own_timeout() {
+async fn an_idle_command_names_its_window() {
     let python = std::process::Command::new("python")
         .arg("--version")
         .output()
@@ -999,7 +999,8 @@ async fn shell_stops_at_its_own_timeout() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let tool = ShellTool::new(vec!["python".to_owned()]).with_timeout(Duration::from_millis(300));
+    let tool =
+        ShellTool::new(vec!["python".to_owned()]).with_idle_window(Duration::from_millis(300));
     let mut args = ToolArgs::new();
     args.insert("program", ArgValue::String("python".to_owned()));
     args.insert(
@@ -1013,9 +1014,14 @@ async fn shell_stops_at_its_own_timeout() {
     let started = Instant::now();
     let result = tool.call(args, &ctx(dir.path())).await;
 
-    assert_eq!(
-        result.error().map(|error| error.code),
-        Some(ErrorCode::Timeout)
+    let error = result.error().expect("the call has to fail");
+    assert_eq!(error.code, ErrorCode::Timeout);
+    // The message names the inactivity window, not a call deadline: the two
+    // clocks have to be tellable apart in a transcript.
+    assert!(
+        error.message.contains("no output for 300 ms"),
+        "{}",
+        error.message
     );
     assert!(started.elapsed() < Duration::from_secs(10));
 }

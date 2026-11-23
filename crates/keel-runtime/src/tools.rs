@@ -1723,7 +1723,7 @@ const MAX_TOOL_DURATION: Duration = Duration::from_secs(2 * 60 * 60);
 
 pub struct ShellTool {
     allowlist: Vec<String>,
-    timeout: Duration,
+    idle_window: Duration,
     background: Option<Arc<dyn BackgroundTasks>>,
 }
 
@@ -1731,7 +1731,7 @@ impl ShellTool {
     pub fn new(allowlist: Vec<String>) -> Self {
         Self {
             allowlist,
-            timeout: Duration::from_secs(60),
+            idle_window: Duration::from_secs(60),
             background: None,
         }
     }
@@ -1742,10 +1742,11 @@ impl ShellTool {
         Self::new(command::coding_allowlist())
     }
 
-    /// The host sets this from the same limit the dispatcher enforces, so a
-    /// build can be given more time without editing the profile.
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+    /// How long the command may go without printing anything. The dispatcher's
+    /// `call_deadline` still caps the call as a whole, so this is not a second
+    /// wall-clock limit.
+    pub fn with_idle_window(mut self, idle_window: Duration) -> Self {
+        self.idle_window = idle_window;
         self
     }
 
@@ -1920,7 +1921,7 @@ impl Tool for ShellTool {
             program,
             args: &command_args,
             cwd: &cwd,
-            timeout: self.timeout,
+            idle_window: self.idle_window,
             max_duration,
         };
         let background = matches!(

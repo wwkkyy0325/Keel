@@ -81,10 +81,26 @@ impl ToolError {
         Self::new(ErrorCode::PermissionDenied, message, false)
     }
 
-    pub fn timeout(limit: Duration) -> Self {
+    /// The wall clock for one call ran out.
+    pub fn deadline(limit: Duration) -> Self {
         Self::new(
             ErrorCode::Timeout,
-            format!("tool call exceeded {} ms", limit.as_millis()),
+            format!("tool call did not finish within {} ms", limit.as_millis()),
+            true,
+        )
+    }
+
+    /// The command printed nothing for the whole inactivity window. Distinct
+    /// from `deadline` on purpose: a `cargo test` that stops printing for sixty
+    /// seconds is a different event from a call that ran five minutes, and the
+    /// two are fixed by different numbers.
+    pub fn idle_window(limit: Duration) -> Self {
+        Self::new(
+            ErrorCode::Timeout,
+            format!(
+                "no output for {} ms; the command was stopped",
+                limit.as_millis()
+            ),
             true,
         )
     }

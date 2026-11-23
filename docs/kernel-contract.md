@@ -91,11 +91,14 @@ Stable within a major version:
   parallel, capped at eight at a time; mutating calls stay serialized.
 - The tool protocol: names, parameter kinds, risk levels and result envelopes.
   `Tool::concurrent()` lets a mutating tool join the parallel batch; the
-  declared risk stays for the UI and audit. `Tool::timeout()` lets a tool
-  declare a ceiling above the session's `tool_timeout` for one call; the
+  declared risk stays for the UI and audit. `Tool::call_deadline()` lets a
+  tool declare a ceiling above the session's `call_deadline` for one call; the
   dispatcher uses the larger value, and the lesser when the tool declares
-  none. `ToolResult::with_usage` attaches tokens spent outside the main model
-  loop (a sub-agent), and the driver adds them to the turn usage.
+  none. That clock is wall clock per call; a command's own inactivity window
+  (`CommandSpec::idle_window`, `[verification] idle_window_ms`) is a separate
+  number, and the two produce different errors. `ToolResult::with_usage`
+  attaches tokens spent outside the main model loop (a sub-agent), and the
+  driver adds them to the turn usage.
   A tool declared `read_only` may only declare read access; the dispatcher
   rejects a write or execute request before the permission gate runs, so the
   concurrent read batch cannot hide a mutation. A tool call whose arguments
@@ -258,7 +261,7 @@ with its UI, and does not need the reference CLI.
 | Path confinement | `a_symlink_cannot_read_outside_the_workspace`, `a_symlink_cannot_write_outside_the_workspace`, `parent_components_do_not_pop_the_filesystem_root` |
 | Extra roots | `an_extra_read_root_allows_reads_and_confirms_writes`, `an_extra_write_root_allows_reads_and_writes`, `the_most_specific_root_wins`, `a_filesystem_root_is_rejected`, `a_root_added_after_construction_survives_grant_revocation`, `adding_the_same_root_twice_keeps_the_first_scope` |
 | Tool output spill | `reading_a_spilled_output_is_allowed`, `the_rest_of_keel_stays_denied` |
-| Tool timeout | `tool_timeout_returns_a_timeout_error`, `a_tool_can_raise_its_timeout` |
+| Tool deadline | `call_deadline_returns_a_timeout_error`, `a_tool_can_raise_its_deadline`, `an_idle_command_names_its_window` |
 | Malformed tool call | `a_malformed_tool_call_becomes_a_tool_failure`, `a_malformed_call_becomes_a_malformed_finished_call` |
 | `Summarizer` | `crates/keel-runtime` summarizer unit tests |
 | `TrashStore` | `crates/keel-runtime` trash unit tests |

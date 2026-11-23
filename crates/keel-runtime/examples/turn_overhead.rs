@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
         thinking_budget: 0,
         verification: VerificationMode::None,
-        verification_timeout: Duration::from_secs(60),
+        verification_idle_window: Duration::from_secs(60),
         memory: MemoryPolicy {
             mode: MemoryMode::Off,
             promotion: PromotionMode::Strict,
@@ -86,7 +86,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             limits: TurnLimits {
                 max_model_calls: 4,
                 max_tool_calls: 0,
-                tool_timeout: Duration::from_secs(1),
+                call_deadline: Duration::from_secs(1),
                 turn_timeout: Duration::from_secs(5),
                 max_turn_input_tokens: u64::MAX,
             },

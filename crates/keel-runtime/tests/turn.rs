@@ -1208,7 +1208,7 @@ fn two_call_limits() -> TurnLimits {
     TurnLimits {
         max_model_calls: 2,
         max_tool_calls: 8,
-        tool_timeout: Duration::from_millis(200),
+        call_deadline: Duration::from_millis(200),
         turn_timeout: Duration::from_secs(2),
         max_turn_input_tokens: u64::MAX,
     }
@@ -1784,7 +1784,7 @@ async fn a_late_interjection_is_reported_instead_of_dropped_silently() {
     let limits = TurnLimits {
         max_model_calls: 1,
         max_tool_calls: 8,
-        tool_timeout: Duration::from_millis(200),
+        call_deadline: Duration::from_millis(200),
         turn_timeout: Duration::from_secs(2),
         max_turn_input_tokens: u64::MAX,
     };
@@ -1952,7 +1952,7 @@ async fn the_turn_budget_forces_the_final_call_without_telling_the_model() {
     let limits = TurnLimits {
         max_model_calls: 10,
         max_tool_calls: 8,
-        tool_timeout: Duration::from_millis(200),
+        call_deadline: Duration::from_millis(200),
         turn_timeout: Duration::from_secs(5),
         // One token is more than the first call can avoid spending, so the
         // second call is the answer.

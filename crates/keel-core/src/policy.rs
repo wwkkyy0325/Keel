@@ -142,7 +142,7 @@ pub trait Policy: Send + Sync {
     /// wall-clock limit: a suite that keeps printing is never cut off, a silent
     /// hang is. A profile widens it for a repository whose own check is slow to
     /// start; the default of one minute is the verification default.
-    fn verification_timeout(&self) -> Duration {
+    fn verification_idle_window(&self) -> Duration {
         Duration::from_secs(60)
     }
     fn memory_policy(&self) -> MemoryPolicy;

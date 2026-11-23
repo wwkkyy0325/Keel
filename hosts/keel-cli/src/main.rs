@@ -424,8 +424,8 @@ async fn run() -> Result<ExitCode, KernelError> {
     if let Some(ms) = args.turn_timeout_ms {
         limits.turn_timeout = std::time::Duration::from_millis(ms);
     }
-    if let Some(ms) = args.tool_timeout_ms {
-        limits.tool_timeout = std::time::Duration::from_millis(ms);
+    if let Some(ms) = args.call_deadline_ms {
+        limits.call_deadline = std::time::Duration::from_millis(ms);
     }
     if let Some(tokens) = args.max_turn_tokens {
         limits.max_turn_input_tokens = tokens.max(1);
@@ -462,7 +462,7 @@ async fn run() -> Result<ExitCode, KernelError> {
     registry.register(Arc::new(CodeSearchTool::new()))?;
     registry.register(Arc::new(
         ShellTool::coding_defaults()
-            .with_timeout(limits.tool_timeout)
+            .with_idle_window(limits.call_deadline)
             .with_background(background.clone()),
     ))?;
     registry.register(Arc::new(WriteFileTool::new(trash.clone())))?;
@@ -1481,7 +1481,7 @@ struct Args {
     interject: Option<String>,
     interject_after_ms: u64,
     /// Host-owned per-tool inactivity window; the policy default is 300 s.
-    tool_timeout_ms: Option<u64>,
+    call_deadline_ms: Option<u64>,
     /// SQLite file for session persistence.
     store: Option<PathBuf>,
     /// Session id inside the store.
@@ -1608,7 +1608,7 @@ fn parse_args() -> Result<Args, KernelError> {
     let mut max_turn_tokens = None;
     let mut interject = None;
     let mut interject_after_ms = 1000u64;
-    let mut tool_timeout_ms = None;
+    let mut call_deadline_ms = None;
     let mut store = None;
     let mut session_id = "default".to_owned();
     let mut keyring_set = None;
@@ -1906,7 +1906,7 @@ fn parse_args() -> Result<Args, KernelError> {
                         "`--tool-timeout-ms` must be a positive integer",
                     ));
                 }
-                tool_timeout_ms = Some(ms);
+                call_deadline_ms = Some(ms);
             }
             other => {
                 return Err(invalid_config(format!("unknown argument `{other}`")));
@@ -1981,7 +1981,7 @@ fn parse_args() -> Result<Args, KernelError> {
         stop_on_error,
         retry_errors,
         turn_timeout_ms,
-        tool_timeout_ms,
+        call_deadline_ms,
         max_turn_tokens,
         interject,
         interject_after_ms,

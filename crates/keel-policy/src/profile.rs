@@ -83,9 +83,12 @@ struct ToolsSection {
 struct VerificationSection {
     mode: String,
     /// Inactivity window for one verification command, in milliseconds. Absent
-    /// means the kernel default of sixty seconds.
-    #[serde(default = "default_verification_command_timeout_ms")]
-    command_timeout_ms: u64,
+    /// means the kernel default of sixty seconds. The old name,
+    /// `command_timeout_ms`, still loads: it never was a wall clock, and a rig
+    /// file written for the old name should not stop resolving.
+    #[serde(default = "default_verification_idle_window_ms")]
+    #[serde(alias = "command_timeout_ms")]
+    idle_window_ms: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,7 +132,7 @@ fn default_context_window() -> u32 {
     128_000
 }
 
-fn default_verification_command_timeout_ms() -> u64 {
+fn default_verification_idle_window_ms() -> u64 {
     60_000
 }
 
@@ -325,7 +328,7 @@ pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, Ker
 
     let permission_level = parse_permission_level(&file.permission.level)?;
     let verification = parse_verification_mode(&file.verification.mode)?;
-    let verification_timeout = Duration::from_millis(file.verification.command_timeout_ms.max(1));
+    let verification_idle_window = Duration::from_millis(file.verification.idle_window_ms.max(1));
     let compaction = parse_compaction(&file.context.compaction)?;
     let interaction = parse_interaction(&file.interaction)?;
 
@@ -362,7 +365,7 @@ pub fn from_profile_str(raw: &str, base_dir: &Path) -> Result<RuntimeConfig, Ker
             recall_limit: 8,
         },
         permission_level,
-        verification_timeout,
+        verification_idle_window,
         model_route: ModelRoute {
             provider: file.model.provider,
             model: file.model.model,

@@ -39,7 +39,7 @@ pub fn runtime_config(
         },
         thinking_budget: 0,
         verification: VerificationMode::None,
-        verification_timeout: Duration::from_secs(60),
+        verification_idle_window: Duration::from_secs(60),
         memory: MemoryPolicy {
             mode: MemoryMode::Off,
             promotion: PromotionMode::Strict,
@@ -137,7 +137,7 @@ pub fn test_limits() -> TurnLimits {
     TurnLimits {
         max_model_calls: 8,
         max_tool_calls: 8,
-        tool_timeout: Duration::from_millis(200),
+        call_deadline: Duration::from_millis(200),
         turn_timeout: Duration::from_secs(2),
         max_turn_input_tokens: u64::MAX,
     }

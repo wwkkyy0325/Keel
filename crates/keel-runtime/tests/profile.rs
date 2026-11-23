@@ -67,21 +67,21 @@ fn coding_profile_loads() {
 }
 
 #[test]
-fn verification_command_timeout_defaults_to_a_minute_and_follows_the_profile() {
+fn verification_idle_window_defaults_to_a_minute_and_follows_the_profile() {
     let config = parse(MINIMAL).unwrap();
     assert_eq!(
-        config.verification_timeout,
+        config.verification_idle_window,
         std::time::Duration::from_secs(60),
         "a profile that says nothing gets the kernel default"
     );
 
     let widened = MINIMAL.replace(
         "[verification]\nmode = \"none\"",
-        "[verification]\nmode = \"none\"\ncommand_timeout_ms = 180000",
+        "[verification]\nmode = \"none\"\nidle_window_ms = 180000",
     );
     let config = parse(&widened).unwrap();
     assert_eq!(
-        config.verification_timeout,
+        config.verification_idle_window,
         std::time::Duration::from_secs(180)
     );
 }
@@ -348,7 +348,7 @@ fn the_default_limits_fit_a_long_task() {
         limits.max_model_calls
     );
     assert!(limits.turn_timeout >= std::time::Duration::from_secs(1800));
-    assert!(limits.tool_timeout >= std::time::Duration::from_secs(120));
+    assert!(limits.call_deadline >= std::time::Duration::from_secs(120));
     assert_eq!(limits.max_tool_calls, config.tool_budget);
     assert!(config.tool_budget >= 1000, "{}", config.tool_budget);
     assert!(
