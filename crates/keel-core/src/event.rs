@@ -218,6 +218,10 @@ pub enum Event {
         ok: bool,
         error: Option<ErrorCode>,
         duration_ms: u64,
+        /// The answer came from this turn's memo, not from a second run of the
+        /// call (ADR 0070). A reused call reports its own `duration_ms`, which
+        /// is the cost of the lookup.
+        reused: bool,
         /// Bounded, redacted output for a live UI. Serialization skips it so
         /// file contents and command output stay out of the persisted event
         /// stream.
@@ -486,6 +490,7 @@ mod tests {
             ok: true,
             error: None,
             duration_ms: 3,
+            reused: false,
             output_preview: Some("file contents".to_owned()),
         };
         let value = serde_json::to_value(&event).unwrap();

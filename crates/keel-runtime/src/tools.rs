@@ -1758,6 +1758,37 @@ impl ShellTool {
 
 #[async_trait]
 impl Tool for ShellTool {
+    /// A command that only reads can answer twice from one run; a command that
+    /// writes cannot (ADR 0070).
+    ///
+    /// The model's own `mutates` flag is honoured first, then the program and
+    /// its subcommand. See [`command::read_only`] for what counts as reading.
+    fn repeatable(&self, args: &ToolArgs) -> bool {
+        if matches!(
+            args.get("mutates"),
+            Some(keel_core::ArgValue::Boolean(true))
+        ) {
+            return false;
+        }
+        // A background call starts something that outlives the answer.
+        if matches!(
+            args.get("background"),
+            Some(keel_core::ArgValue::String(value)) if value == "true"
+        ) {
+            return false;
+        }
+        let Ok(program) = args.require_str("program") else {
+            return false;
+        };
+        let list: Vec<&str> = match args.get("args") {
+            Some(keel_core::ArgValue::StringList(values)) => {
+                values.iter().map(String::as_str).collect()
+            }
+            _ => Vec::new(),
+        };
+        command::read_only(program, &list)
+    }
+
     fn schema(&self) -> ToolSchema {
         ToolSchema {
             name: "shell".to_owned(),

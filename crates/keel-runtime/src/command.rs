@@ -82,6 +82,66 @@ pub fn is_allowed(program: &str, allowlist: &[String]) -> bool {
         .any(|allowed| allowed.eq_ignore_ascii_case(name))
 }
 
+/// Programs that only report on the workspace. Running one of these twice in
+/// a row answers the same thing, so the dispatcher may reuse the first answer
+/// (ADR 0070).
+///
+/// The list is short on purpose, and the programs that read *and* write are
+/// left off entirely rather than filtered: `sed`, `find`, `tee`, `awk`, `git`
+/// and `cargo` are the common offenders, and `git`/`cargo` are handled by
+/// subcommand below. A program wrongly called read-only would hand the model
+/// the answer to a command that did something.
+const READ_ONLY_PROGRAMS: &[&str] = &[
+    "basename", "cat", "column", "date", "df", "diff", "dirname", "du", "echo", "file", "grep",
+    "head", "id", "jq", "ls", "printenv", "pwd", "realpath", "rg", "stat", "tail", "tree", "uname",
+    "wc", "which", "whoami",
+];
+
+/// `git` subcommands that only read the repository.
+const READ_ONLY_GIT: &[&str] = &[
+    "blame",
+    "describe",
+    "diff",
+    "log",
+    "ls-files",
+    "rev-parse",
+    "show",
+    "shortlog",
+    "status",
+];
+
+/// `cargo` subcommands that only report. `test` and `run` are excluded because
+/// they execute the project's own code, which is free to write anything.
+const READ_ONLY_CARGO: &[&str] = &["build", "check", "clippy", "metadata", "tree"];
+
+/// Whether running `program` with `args` can leave the workspace unchanged.
+///
+/// Conservative by design: an unknown program, a path-qualified program, a
+/// flag that writes (`--fix`, `--output=…`), or a subcommand that is not on
+/// the list all answer `false`.
+pub fn read_only(program: &str, args: &[&str]) -> bool {
+    if program.contains('/') || program.contains('\\') {
+        return false;
+    }
+    if args
+        .iter()
+        .any(|arg| *arg == "--fix" || arg.starts_with("--output"))
+    {
+        return false;
+    }
+    let name = program.to_ascii_lowercase();
+    let name = name.strip_suffix(".exe").unwrap_or(&name);
+    // The first bare word after the program is its subcommand. A flag that
+    // takes a value (`git -C dir status`) makes this find the value instead,
+    // which answers `false` — the safe direction.
+    let subcommand = args.iter().find(|arg| !arg.starts_with('-')).copied();
+    match name {
+        "git" => subcommand.is_some_and(|sub| READ_ONLY_GIT.contains(&sub)),
+        "cargo" => subcommand.is_some_and(|sub| READ_ONLY_CARGO.contains(&sub)),
+        _ => READ_ONLY_PROGRAMS.contains(&name),
+    }
+}
+
 /// Runs one command without a shell and returns bounded output.
 ///
 /// Both pipes are drained while the process runs. Memory stays bounded by
@@ -508,5 +568,34 @@ mod tests {
         assert!(!is_allowed("bash", &allowed));
         assert!(!is_allowed("./cargo", &allowed));
         assert!(!is_allowed("C:\\tools\\cargo.exe", &allowed));
+    }
+
+    #[test]
+    fn a_reporting_command_is_read_only() {
+        assert!(read_only("ls", &["-la"]));
+        assert!(read_only("git", &["status", "--porcelain"]));
+        assert!(read_only("git", &["log", "-1"]));
+        assert!(read_only("cargo", &["check", "--all-targets"]));
+        assert!(read_only("cat", &["Cargo.toml"]));
+        assert!(read_only("CARGO.EXE", &["clippy"]));
+    }
+
+    #[test]
+    fn a_command_that_writes_is_not_read_only() {
+        // `sed -i`, `find -delete` and `tee` are not on the list at all.
+        assert!(!read_only("sed", &["-i", "s/a/b/", "src/main.rs"]));
+        assert!(!read_only("find", &[".", "-delete"]));
+        assert!(!read_only("tee", &["out.txt"]));
+        // A listed program with a subcommand that writes.
+        assert!(!read_only("git", &["checkout", "."]));
+        assert!(!read_only("git", &["branch", "-D", "topic"]));
+        assert!(!read_only("cargo", &["run"]));
+        // A listed program with a flag that writes.
+        assert!(!read_only("cargo", &["clippy", "--fix"]));
+        assert!(!read_only("git", &["diff", "--output=patch.txt"]));
+        // A path-qualified program, and one nobody vetted.
+        assert!(!read_only("/bin/ls", &[]));
+        assert!(!read_only("./ls", &[]));
+        assert!(!read_only("python3", &["-c", "print(1)"]));
     }
 }

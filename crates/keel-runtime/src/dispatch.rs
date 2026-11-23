@@ -1,6 +1,6 @@
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use keel_core::{
@@ -28,6 +28,119 @@ struct PreparedCall {
     args: ToolArgs,
     args_preview: String,
     risk: RiskLevel,
+    /// The memo entry this call would fill, when the tool says the call is
+    /// repeatable. `None` means the call is not remembered.
+    memo_key: Option<MemoKey>,
+    /// The write epoch when the call was prepared. A read runs beside the rest
+    /// of its batch, so it only remembers an answer when the epoch has not
+    /// moved since.
+    epoch: u64,
+}
+
+/// One remembered answer: which tool and the exact arguments it ran with.
+/// [`ToolArgs`] keeps its values in a sorted map, so equal arguments render to
+/// the same key.
+type MemoKey = (String, String);
+
+/// Answers already given in the current turn (ADR 0070).
+///
+/// The unit is the turn, not the session: a turn is one request and its
+/// follow-ups, and a host restarts the process between turns often enough that
+/// anything longer would be answering from a tree the user has since edited.
+#[derive(Default)]
+struct Memo {
+    /// The turn the entries belong to; a new turn starts empty.
+    turn: Option<TurnId>,
+    /// Bumped by every call that may write. An entry is only stored under the
+    /// epoch it was answered in, so a call that started before a write cannot
+    /// leave an answer the write has already invalidated.
+    epoch: u64,
+    entries: HashMap<MemoKey, ToolResult>,
+}
+
+// A poisoned memo costs a repeated call, never a wrong answer, so the lock is
+// taken through the poison.
+fn memo_lock(memo: &Mutex<Memo>) -> std::sync::MutexGuard<'_, Memo> {
+    memo.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// Points the memo at `turn_id`, emptying it when the turn has moved on.
+fn memo_turn(memo: &mut Memo, turn_id: TurnId) {
+    if memo.turn != Some(turn_id) {
+        memo.turn = Some(turn_id);
+        memo.epoch = 0;
+        memo.entries.clear();
+    }
+}
+
+/// The answer this turn already gave for `key`, if nothing has been written
+/// since.
+fn memo_get(memo: &Mutex<Memo>, turn_id: TurnId, key: &MemoKey) -> Option<ToolResult> {
+    let mut memo = memo_lock(memo);
+    memo_turn(&mut memo, turn_id);
+    memo.entries.get(key).cloned()
+}
+
+/// Remembers one answer for the rest of the turn.
+fn memo_put(memo: &Mutex<Memo>, turn_id: TurnId, key: MemoKey, result: &ToolResult) {
+    let mut memo = memo_lock(memo);
+    memo_turn(&mut memo, turn_id);
+    memo.entries.insert(key, result.clone());
+}
+
+/// The write epoch this turn reached, for a caller that must notice a write
+/// happening between its own call and its own insert.
+fn memo_epoch(memo: &Mutex<Memo>, turn_id: TurnId) -> u64 {
+    let mut memo = memo_lock(memo);
+    memo_turn(&mut memo, turn_id);
+    memo.epoch
+}
+
+/// Forgets every answer in this turn.
+///
+/// Any call that may write does this: the memo cannot know which earlier answer
+/// a write invalidated, and a stale answer is worse than a repeated call.
+fn memo_wrote(memo: &Mutex<Memo>, turn_id: TurnId) {
+    let mut memo = memo_lock(memo);
+    memo_turn(&mut memo, turn_id);
+    memo.epoch = memo.epoch.wrapping_add(1);
+    memo.entries.clear();
+}
+
+/// Whether an answer says something about the call itself. A cancelled call was
+/// stopped from outside and would answer differently next time, so it is not
+/// remembered; a failed command answered what it will answer again.
+fn memorable(result: &ToolResult) -> bool {
+    !matches!(result.error(), Some(error) if error.code == ErrorCode::Cancelled)
+}
+
+/// The memo key for one call, or `None` when the tool refuses to be remembered.
+///
+/// The arguments are rendered with their lengths, so two different argument
+/// lists cannot produce the same string. [`ToolArgs`] keeps its values in a
+/// sorted map, so equal arguments always render the same way.
+fn memo_key(tool: &dyn Tool, name: &str, args: &ToolArgs) -> Option<MemoKey> {
+    if !tool.repeatable(args) {
+        return None;
+    }
+    let mut rendered = String::new();
+    for key in args.keys() {
+        let Some(value) = args.get(key) else {
+            continue;
+        };
+        let value = format!("{value:?}");
+        rendered.push_str(&format!("{}:{key}{}:{value}", key.len(), value.len()));
+    }
+    Some((name.to_owned(), rendered))
+}
+
+/// A remembered answer handed to a later call. The id and the name belong to
+/// the caller, and the tokens a sub-agent spent are not spent twice.
+fn reissue(mut cached: ToolResult, call_id: ToolCallId, name: &str) -> ToolResult {
+    cached.call_id = call_id;
+    cached.tool = name.to_owned();
+    cached.usage = None;
+    cached
 }
 
 /// Dispatches tool calls: read-only calls run concurrently, mutating and
@@ -38,6 +151,8 @@ pub struct ToolDispatcher {
     permission: Arc<PermissionEngine>,
     interactions: Option<Arc<InteractionBroker>>,
     timeout: Duration,
+    /// Answers this turn has already given (ADR 0070).
+    memo: Arc<Mutex<Memo>>,
 }
 
 impl ToolDispatcher {
@@ -53,6 +168,7 @@ impl ToolDispatcher {
             permission,
             interactions: None,
             timeout,
+            memo: Arc::new(Mutex::new(Memo::default())),
         }
     }
 
@@ -183,6 +299,7 @@ impl ToolDispatcher {
                 continue;
             }
 
+            let key = memo_key(tool.as_ref(), &call.name, &call.args);
             let prepared = PreparedCall {
                 index,
                 tool,
@@ -191,6 +308,8 @@ impl ToolDispatcher {
                 args_preview,
                 args: call.args,
                 risk: schema.risk,
+                epoch: memo_epoch(&self.memo, turn_id),
+                memo_key: key,
             };
             if schema.risk == RiskLevel::ReadOnly || prepared.tool.concurrent() {
                 reads.push(prepared);
@@ -205,6 +324,7 @@ impl ToolDispatcher {
         for prepared in reads {
             let ctx = self.tool_ctx(turn_id, prepared.call_id, cancel.clone());
             let events = self.events.clone();
+            let memo = self.memo.clone();
             let timeout = self.effective_timeout(prepared.tool.as_ref());
             let cancel = cancel.clone();
             let permits = permits.clone();
@@ -220,15 +340,35 @@ impl ToolDispatcher {
                     risk: prepared.risk,
                     args_preview: Some(prepared.args_preview.clone()),
                 });
-                let result = run_tool(
-                    prepared.tool,
-                    prepared.name.clone(),
-                    prepared.args,
-                    ctx,
-                    timeout,
-                    &cancel,
-                )
-                .await;
+                let cached = prepared
+                    .memo_key
+                    .as_ref()
+                    .and_then(|key| memo_get(&memo, turn_id, key));
+                let reused = cached.is_some();
+                let result = match cached {
+                    Some(cached) => reissue(cached, prepared.call_id, &prepared.name),
+                    None => {
+                        run_tool(
+                            prepared.tool,
+                            prepared.name.clone(),
+                            prepared.args,
+                            ctx,
+                            timeout,
+                            &cancel,
+                        )
+                        .await
+                    }
+                };
+                if prepared.memo_key.is_none() && prepared.risk != RiskLevel::ReadOnly {
+                    memo_wrote(&memo, turn_id);
+                }
+                if let Some(key) = prepared.memo_key.clone() {
+                    // A read ran next to the rest of its batch: only remember
+                    // the answer when no write slipped in beside it.
+                    if memorable(&result) && prepared.epoch == memo_epoch(&memo, turn_id) {
+                        memo_put(&memo, turn_id, key, &result);
+                    }
+                }
                 events.append(Event::ToolFinished {
                     turn_id,
                     call_id: prepared.call_id,
@@ -236,6 +376,7 @@ impl ToolDispatcher {
                     ok: result.is_success(),
                     error: result.error().map(|error| error.code),
                     duration_ms: elapsed_ms(start.elapsed()),
+                    reused,
                     output_preview: preview_of(&result),
                 });
                 (prepared.index, result)
@@ -280,24 +421,42 @@ impl ToolDispatcher {
                 args_preview: Some(prepared.args_preview.clone()),
             });
             let ctx = self.tool_ctx(turn_id, prepared.call_id, cancel.clone());
-            let result = if cancel.is_cancelled() {
-                ToolResult::failure(
+            // The lookup happens here rather than when the call was prepared:
+            // the whole round is prepared before any write runs, so the second
+            // identical call only sees the first one's answer at this point.
+            let cached = prepared
+                .memo_key
+                .as_ref()
+                .and_then(|key| memo_get(&self.memo, turn_id, key));
+            let reused = cached.is_some();
+            let result = match cached {
+                Some(cached) => reissue(cached, prepared.call_id, &prepared.name),
+                None if cancel.is_cancelled() => ToolResult::failure(
                     prepared.call_id,
                     prepared.name.clone(),
                     ToolError::cancelled(),
-                )
-            } else {
-                let timeout = self.effective_timeout(prepared.tool.as_ref());
-                run_tool(
-                    prepared.tool,
-                    prepared.name.clone(),
-                    prepared.args,
-                    ctx,
-                    timeout,
-                    cancel,
-                )
-                .await
+                ),
+                None => {
+                    let timeout = self.effective_timeout(prepared.tool.as_ref());
+                    run_tool(
+                        prepared.tool,
+                        prepared.name.clone(),
+                        prepared.args,
+                        ctx,
+                        timeout,
+                        cancel,
+                    )
+                    .await
+                }
             };
+            if prepared.memo_key.is_none() && prepared.risk != RiskLevel::ReadOnly {
+                memo_wrote(&self.memo, turn_id);
+            }
+            if let Some(key) = prepared.memo_key.clone() {
+                if memorable(&result) {
+                    memo_put(&self.memo, turn_id, key, &result);
+                }
+            }
             self.events.append(Event::ToolFinished {
                 turn_id,
                 call_id: prepared.call_id,
@@ -305,6 +464,7 @@ impl ToolDispatcher {
                 ok: result.is_success(),
                 error: result.error().map(|error| error.code),
                 duration_ms: elapsed_ms(start.elapsed()),
+                reused,
                 output_preview: preview_of(&result),
             });
             results[prepared.index] = Some(result);
@@ -512,6 +672,7 @@ impl ToolDispatcher {
             ok: false,
             error: result.error().map(|error| error.code),
             duration_ms: 0,
+            reused: false,
             output_preview: preview_of(&result),
         });
         result

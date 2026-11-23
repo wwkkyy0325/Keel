@@ -1938,6 +1938,7 @@ mod tests {
             ok: true,
             error: None,
             duration_ms: 12,
+            reused: false,
             output_preview: Some("all tests passed".to_owned()),
         });
 

@@ -314,6 +314,20 @@ pub trait Tool: Send + Sync {
         false
     }
 
+    /// May be answered from an identical earlier call in the same turn, as long
+    /// as nothing has been written since.
+    ///
+    /// The dispatcher keeps that promise: a call to a tool that says yes is
+    /// served from a per-turn memo instead of running again, and every call
+    /// that says no clears the memo. So a tool may only say yes when the call
+    /// cannot write, cannot start something that outlives it, and cannot be
+    /// changed by anything except a call that declares itself
+    /// non-repeatable. The default is no: a tool that answers without side
+    /// effects still reads state that another tool may have moved.
+    fn repeatable(&self, _args: &ToolArgs) -> bool {
+        false
+    }
+
     /// A tool that legitimately runs longer than the session's tool timeout
     /// may raise its own ceiling. The dispatcher enforces the larger of the
     /// two, so a call cannot exceed the configured limit unless the tool

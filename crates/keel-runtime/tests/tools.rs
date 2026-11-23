@@ -794,6 +794,35 @@ async fn apply_edits_rejects_mismatched_lists() {
 }
 
 #[tokio::test]
+async fn a_reporting_shell_command_may_be_answered_from_the_memo() {
+    let tool = ShellTool::new(vec!["git".to_owned()]);
+    let mut args = ToolArgs::new();
+    args.insert("program", ArgValue::String("git".to_owned()));
+    args.insert(
+        "args",
+        ArgValue::StringList(vec!["status".to_owned(), "--porcelain".to_owned()]),
+    );
+    assert!(tool.repeatable(&args));
+
+    // A command that writes, the model's own `mutates` flag, and a background
+    // call all refuse to be remembered.
+    let mut writes = args.clone();
+    writes.insert(
+        "args",
+        ArgValue::StringList(vec!["commit".to_owned(), "-m".to_owned(), "x".to_owned()]),
+    );
+    assert!(!tool.repeatable(&writes));
+
+    let mut declared = args.clone();
+    declared.insert("mutates", ArgValue::Boolean(true));
+    assert!(!tool.repeatable(&declared));
+
+    let mut background = args.clone();
+    background.insert("background", ArgValue::String("true".to_owned()));
+    assert!(!tool.repeatable(&background));
+}
+
+#[tokio::test]
 async fn shell_runs_allowlisted_programs_without_a_shell() {
     let dir = tempfile::tempdir().unwrap();
     let tool = ShellTool::new(vec!["rustc".to_owned()]);

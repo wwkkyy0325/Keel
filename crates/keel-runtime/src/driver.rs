@@ -1728,6 +1728,7 @@ impl<M: ModelProvider> TurnDriver<M> {
                         ok: false,
                         error: Some(ErrorCode::InvalidResponse),
                         duration_ms: 0,
+                        reused: false,
                         output_preview: Some(message.clone()),
                     });
                 }
