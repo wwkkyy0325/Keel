@@ -13,18 +13,19 @@ pull back under a cap of a quarter of the remaining budget (`context.rs`), the
 memo is rewritten every third seal inside 256..4096 tokens, and the budget
 doubles up to `max_budget_tokens` when a call does not fit.
 
-- **The memory stage fills oldest-first and drops the newest in silence.** The
-  block stops at a quarter of the stage allowance (`MemoryStage::build`,
-  `context.rs`), so facts cannot crowd out history — but it walks
-  global → workspace → session in insertion order and `break`s, so the facts that
-  fall out first are the most recent session ones. The largest conversation in
-  the Keelson state directory carries 197 facts, 39 KB, about 9.8 k tokens
-  against a quarter of what the stages ahead of it leave — at most 16 k of a
-  64 k working set (2026-11-23). That is one
-  conversation's growth away from hiding a fact the user just stated, with
-  nothing saying so. The next step is to keep the newest first — and any fact
-  that is confirmed or user-explicit ahead of the rest — and to report how many
-  were left out, rather than lowering a cap.
+- **Done (ADR 0071): the memory stage keeps the newest fact and says what it
+  left out.** The block still stops at a quarter of the stage allowance
+  (`MemoryStage::build`, `context.rs`), but it now sorts before it fills —
+  global → workspace → session, confirmed first inside a scope, newest
+  `segment_id` first after that — and a line that does not fit is skipped instead
+  of ending the block, so one long statement no longer hides every shorter one
+  behind it. When anything was skipped the block ends with
+  `(N older entries were left out of this block)` and the stage emits
+  `Event::FactsClipped { turn_id, kept, skipped }`; Keelson reads it into the
+  status line (its ADR 0075). The cap is unchanged: re-measured over the 16
+  snapshots in the Keelson state directory (13 with facts, 705 entries,
+  2026-11-23) the largest block is 3 178 tokens against a 5 952 budget, so
+  nothing clips today and the report is a guard, not a warning.
 - **`L2`/`L3` compression stays model-free.** The ladder rewrites the memo with
   the model only above that level. Whether the model should also write the
   record is the question in `tasks/m3-summarization-research.md`; it is
