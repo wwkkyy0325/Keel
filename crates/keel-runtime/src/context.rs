@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use keel_core::{
-    estimate_tokens, BuildCtx, CancelToken, ContextRecipe, ContextStage, Fragment, KernelError,
-    Message, MessageRole,
+    estimate_tokens, BuildCtx, CancelToken, ContextRecipe, ContextStage, Fact, Fragment,
+    KernelError, Message, MessageRole,
 };
 
 /// Result of one context assembly pass.
@@ -688,7 +688,25 @@ impl ContextStage for MemoryStage {
         let mut used = estimate_tokens(&text);
         // Memory never takes more than a quarter of the allowance.
         let budget = (ctx.budget_tokens / 4).max(50);
-        for fact in ctx.facts {
+        // The allowance is finite and the list is not, so the order decides
+        // what survives. Durable first (a preference outlives this
+        // conversation), then confirmed, then the newest: a statement the user
+        // made a minute ago is worth more than one from three days ago, and a
+        // fact that is neither durable nor recent is the cheapest to drop.
+        let mut ordered: Vec<&Fact> = ctx.facts.iter().collect();
+        ordered.sort_by(|a, b| {
+            scope_rank(a.scope)
+                .cmp(&scope_rank(b.scope))
+                .then_with(|| b.confirmed.cmp(&a.confirmed))
+                .then_with(|| b.segment_id.cmp(&a.segment_id))
+                .then_with(|| a.key.cmp(&b.key))
+        });
+        let mut kept = 0u32;
+        let mut skipped = 0u32;
+        // A line that does not fit does not end the block: the list is
+        // ordered, not sorted by size, so one long statement must not hide the
+        // shorter ones behind it.
+        for fact in ordered {
             let scope = match fact.scope {
                 keel_core::FactScope::Global => "global",
                 keel_core::FactScope::Workspace => "workspace",
@@ -697,18 +715,44 @@ impl ContextStage for MemoryStage {
             let line = format!("- {} ({scope})\n", fact.statement);
             let tokens = estimate_tokens(&line);
             if used.saturating_add(tokens) > budget {
-                break;
+                skipped = skipped.saturating_add(1);
+                continue;
             }
             used = used.saturating_add(tokens);
+            kept = kept.saturating_add(1);
             text.push_str(&line);
         }
-        if text == "[memory]\n" {
+        if kept == 0 {
             return None;
+        }
+        if skipped > 0 {
+            // The model is the reader that can act on a partial memory: told
+            // nothing, it answers "you never said that" instead of checking.
+            text.push_str(&format!(
+                "({skipped} older entries were left out of this block)\n"
+            ));
+            if let Some(events) = ctx.events {
+                events.emit(keel_core::Event::FactsClipped {
+                    turn_id: ctx.turn_id,
+                    kept,
+                    skipped,
+                });
+            }
         }
         Some(vec![Fragment {
             role: MessageRole::System,
             text,
         }])
+    }
+}
+
+/// Lower value survives longer: a global preference outlives the workspace it
+/// was stated in, which outlives the conversation.
+fn scope_rank(scope: keel_core::FactScope) -> u8 {
+    match scope {
+        keel_core::FactScope::Global => 0,
+        keel_core::FactScope::Workspace => 1,
+        keel_core::FactScope::Session => 2,
     }
 }
 

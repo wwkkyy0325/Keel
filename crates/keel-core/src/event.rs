@@ -180,6 +180,13 @@ pub enum Event {
         turn_id: TurnId,
         key: String,
     },
+    /// The memory block ran out of allowance and left facts out. `kept` is
+    /// what the model saw, `skipped` what it did not.
+    FactsClipped {
+        turn_id: TurnId,
+        kept: u32,
+        skipped: u32,
+    },
     ModelStarted {
         turn_id: TurnId,
         provider: String,
@@ -381,6 +388,7 @@ impl Event {
             | Self::CompressionSkipped { turn_id, .. }
             | Self::FactPromoted { turn_id, .. }
             | Self::FactForgotten { turn_id, .. }
+            | Self::FactsClipped { turn_id, .. }
             | Self::ModelStarted { turn_id, .. }
             | Self::ModelFinished { turn_id, .. }
             | Self::ModelFailed { turn_id, .. }
@@ -433,6 +441,7 @@ impl Event {
             Self::CompressionSkipped { .. } => "compression_skipped",
             Self::FactPromoted { .. } => "fact_promoted",
             Self::FactForgotten { .. } => "fact_forgotten",
+            Self::FactsClipped { .. } => "facts_clipped",
             Self::ModelStarted { .. } => "model_started",
             Self::ModelFinished { .. } => "model_finished",
             Self::ModelFailed { .. } => "model_failed",

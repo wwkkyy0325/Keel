@@ -6,7 +6,7 @@ use keel_core::{
     BuildCtx, CancelToken, CompactionStep, ContextRecipe, ContextStage, Fact, FactScope, Fragment,
     KernelError, MessageRole, TodoList, TodoStatus, TurnId,
 };
-use keel_runtime::{ContextBuilder, TaskStateStage};
+use keel_runtime::{ContextBuilder, MemoryStage, TaskStateStage};
 
 struct StaticStage {
     name: &'static str,
@@ -381,6 +381,96 @@ async fn facts_are_emitted_as_a_memory_block() {
     assert!(built.fragments[0]
         .text
         .contains("always use tabs in this repo (workspace)"));
+}
+
+/// A statement exactly seventy-six characters long, so one memory line costs
+/// twenty-two tokens and the allowance below holds precisely two of them.
+fn statement(prefix: &str) -> String {
+    let mut text = prefix.to_owned();
+    while text.len() < 76 {
+        text.push('x');
+    }
+    text
+}
+
+fn fact(key: &str, prefix: &str, scope: FactScope, confirmed: bool, segment_id: u32) -> Fact {
+    Fact {
+        key: key.to_owned(),
+        statement: statement(prefix),
+        scope,
+        confirmed,
+        segment_id,
+    }
+}
+
+fn memory_ctx<'a>(facts: &'a [Fact], events: Option<&'a dyn keel_core::EventSink>) -> BuildCtx<'a> {
+    BuildCtx {
+        turn_id: TurnId::new(1),
+        input: "input",
+        history: &[],
+        records: &[],
+        summary: None,
+        recalled: &[],
+        todos: None,
+        facts,
+        system_prompt: "system",
+        budget_tokens: 100,
+        detail_share: 0.8,
+        events,
+    }
+}
+
+#[tokio::test]
+async fn memory_keeps_durable_facts_and_reports_what_it_left_out() {
+    let facts = vec![
+        fact("k0", "global", FactScope::Global, true, 0),
+        fact("k1", "workspace", FactScope::Workspace, false, 3),
+        fact("k2", "alpha", FactScope::Session, true, 4),
+        fact("k3", "bravo", FactScope::Session, true, 9),
+    ];
+    let log = keel_runtime::EventLog::new();
+    let ctx = memory_ctx(&facts, Some(&log));
+
+    let built = MemoryStage::new().build(&ctx).await.expect("memory");
+    let text = &built[0].text;
+
+    assert!(text.contains(&statement("global")));
+    assert!(text.contains(&statement("workspace")));
+    assert!(
+        !text.contains(&statement("alpha")) && !text.contains(&statement("bravo")),
+        "a session fact waits behind the durable ones: {text}"
+    );
+    assert!(
+        text.contains("(2 older entries were left out of this block)"),
+        "the block says it is partial: {text}"
+    );
+
+    let events = log.snapshot();
+    match &events.last().expect("one event").event {
+        keel_core::Event::FactsClipped { kept, skipped, .. } => {
+            assert_eq!((*kept, *skipped), (2, 2));
+        }
+        other => panic!("unexpected event: {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn memory_prefers_confirmed_then_newest_inside_one_scope() {
+    let facts = vec![
+        fact("k0", "confirmed-old", FactScope::Session, true, 2),
+        fact("k1", "plain-old", FactScope::Session, false, 3),
+        fact("k2", "plain-new", FactScope::Session, false, 8),
+        fact("k3", "plain-newer", FactScope::Session, false, 9),
+    ];
+    let ctx = memory_ctx(&facts, None);
+
+    let built = MemoryStage::new().build(&ctx).await.expect("memory");
+    let text = &built[0].text;
+
+    assert!(text.contains(&statement("confirmed-old")));
+    assert!(text.contains(&statement("plain-newer")));
+    assert!(!text.contains(&statement("plain-old")));
+    assert!(!text.contains(&statement("plain-new")));
 }
 
 #[tokio::test]
