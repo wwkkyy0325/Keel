@@ -275,6 +275,9 @@ async fn stream_cut_ends_the_turn_in_error() {
     let dir = tempfile::tempdir().unwrap();
     let events = Arc::new(EventLog::new());
     let config = common::runtime_config(&[], 0, PermissionLevel::WorkspaceAuto);
+    // The cut came after a sentence the reader had already seen, so the round
+    // is not asked again: the second answer would sit under the first one on
+    // the same card (ADR 0075).
     let model = MockModel::new(vec![MockStep::CutAfter("partial".to_owned())]);
 
     let driver = common::build_driver(
@@ -291,6 +294,42 @@ async fn stream_cut_ends_the_turn_in_error() {
     assert_eq!(
         outcome.error.as_ref().map(|error| error.code()),
         Some(ErrorCode::StreamCut)
+    );
+}
+
+#[tokio::test]
+async fn a_stream_that_cut_before_it_spoke_is_asked_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(EventLog::new());
+    let config = common::runtime_config(&[], 0, PermissionLevel::WorkspaceAuto);
+    // The first call opened a stream, said nothing and closed. Nothing reached
+    // the screen, so the same request goes out once more and this time it is
+    // answered (ADR 0075).
+    let model = MockModel::new(vec![
+        MockStep::CutAfter(String::new()),
+        MockStep::Text("done".to_owned()),
+    ]);
+
+    let driver = common::build_driver(
+        model,
+        config,
+        events.clone(),
+        dir.path(),
+        common::test_limits(),
+    );
+    let outcome = driver.run("hi", CancelToken::new()).await;
+
+    assert_eq!(outcome.state, TurnState::Done);
+    assert_eq!(outcome.text, "done");
+    let logged = events.snapshot().iter().any(|record| {
+        matches!(
+            &record.event,
+            Event::ModelFailed { code, .. } if *code == ErrorCode::StreamCut
+        )
+    });
+    assert!(
+        logged,
+        "the attempt that was cut is in the log even though the turn recovered"
     );
 }
 

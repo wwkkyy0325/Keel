@@ -57,6 +57,17 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   terms — 155 KB — into one segment of a 495 KB session. The budget applies
   to segment terms only; a recall query is still built from the whole
   question.
+- A request that fails on the transport says why. `ModelError::request` and
+  `ModelError::stream_io` walk the error's source chain into the message, so a
+  turn that stops on one reads `error sending request for url (…): client error
+  (SendRequest): connection closed before message completed` instead of the
+  bare first line (ADR 0074). Both adapters had thrown the chain away in
+  `error.to_string()`.
+- A stream the provider cut before it said anything is asked again, once: the
+  driver resends only when the answer had put no character on screen, so a
+  reader never sees one sentence twice (ADR 0075). The retry backoff is
+  second-scale now — 500 ms doubled per attempt — where it used to spend its
+  whole window in 600 ms, which suits a proxy hiccup and not a reset connection.
 
 ### Evidence
 

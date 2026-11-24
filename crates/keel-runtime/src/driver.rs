@@ -1425,11 +1425,15 @@ impl<M: ModelProvider> TurnDriver<M> {
                         Ok(None) => {
                             let failure =
                                 ModelError::stream_cut("model stream ended without a finish chunk");
-                            if failure.retryable
-                                && failure.code == ErrorCode::InvalidResponse
-                                && attempt < MAX_MODEL_RETRIES
-                            {
+                            if resend_worthwhile(&failure, &round_text, &round_reasoning, attempt) {
                                 attempt += 1;
+                                self.record_model_failure(
+                                    turn_id,
+                                    &route,
+                                    model_started,
+                                    failure.code,
+                                    &failure.message,
+                                );
                                 text.truncate(text_before);
                                 continue 'attempt;
                             }
@@ -1444,16 +1448,20 @@ impl<M: ModelProvider> TurnDriver<M> {
                             return Err(KernelError::Model(failure));
                         }
                         Ok(Some(Err(failure))) => {
-                            if failure.retryable
-                                && failure.code == ErrorCode::InvalidResponse
-                                && attempt < MAX_MODEL_RETRIES
-                            {
+                            if resend_worthwhile(&failure, &round_text, &round_reasoning, attempt) {
                                 if let Some(note) = invalid_tool_arguments_note(&failure) {
                                     let note = Arc::new(Message::user(note));
                                     request.messages.push(note.clone());
                                     messages.push(note);
                                 }
                                 attempt += 1;
+                                self.record_model_failure(
+                                    turn_id,
+                                    &route,
+                                    model_started,
+                                    failure.code,
+                                    &failure.message,
+                                );
                                 text.truncate(text_before);
                                 continue 'attempt;
                             }
@@ -2292,6 +2300,32 @@ fn fallback_memo(
         text.push_str(&line);
     }
     Some((trim_to_budget(&text, budget), used))
+}
+
+/// Whether a model stream that stopped before finishing is asked again.
+///
+/// Two answers, both bounded by `MAX_MODEL_RETRIES`:
+///
+/// - A malformed answer is resent with a note naming what was wrong (ADR 0055),
+///   whether or not it had streamed text: that text is rolled back with it.
+/// - A stream that died on the wire is resent only while the round has shown the
+///   user nothing (ADR 0075). Text already streamed stays on the screen while
+///   the second request streams its own, and the reader would then see one
+///   sentence twice. A round that had only reached its tool calls had dispatched
+///   none of them — calls run after the round finishes — so nothing is lost.
+///
+/// The adapter cannot make this call for itself: its retries cover the request,
+/// and by the time a chunk read fails the response body is already open.
+fn resend_worthwhile(
+    failure: &ModelError,
+    round_text: &str,
+    round_reasoning: &str,
+    attempt: u32,
+) -> bool {
+    attempt < MAX_MODEL_RETRIES
+        && failure.retryable
+        && (failure.code == ErrorCode::InvalidResponse
+            || (round_text.is_empty() && round_reasoning.is_empty()))
 }
 
 /// A retried model call gets a note when the previous answer's tool call had
