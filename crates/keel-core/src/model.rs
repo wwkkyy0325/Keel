@@ -6,7 +6,7 @@ use serde::Serialize;
 use tokio::sync::mpsc;
 
 use crate::cancel::CancelToken;
-use crate::error::ErrorCode;
+use crate::error::{error_chain, ErrorCode};
 use crate::ids::ToolCallId;
 use crate::interaction::InteractionRequest;
 use crate::message::Message;
@@ -92,8 +92,22 @@ impl ModelError {
         Self::new(ErrorCode::ModelProvider, message, true)
     }
 
+    /// A request that never reached a response. The transport names the
+    /// request and hides the reason in its source chain, so the message walks
+    /// the chain (ADR 0074). `retryable` stays the caller's call: a connect
+    /// failure and a request the client itself refused are different.
+    pub fn request(error: &(dyn std::error::Error + 'static), retryable: bool) -> Self {
+        Self::new(ErrorCode::ModelProvider, error_chain(error), retryable)
+    }
+
     pub fn stream_cut(message: impl Into<String>) -> Self {
         Self::new(ErrorCode::StreamCut, message, true)
+    }
+
+    /// A stream that stopped while it was being read. The reason sits in the
+    /// chain exactly as it does for a failed request (ADR 0074).
+    pub fn stream_io(error: &(dyn std::error::Error + 'static)) -> Self {
+        Self::new(ErrorCode::StreamCut, error_chain(error), true)
     }
 
     pub fn overflow(message: impl Into<String>) -> Self {

@@ -187,3 +187,88 @@ impl KernelError {
         self.to_string()
     }
 }
+
+/// Joins an error with the reasons behind it.
+///
+/// A transport error names the request it failed and keeps the reason —
+/// `connection refused`, `operation timed out`, `dns error` — in its source
+/// chain. A turn that stops on one shows only its message, so the chain has to
+/// be walked before the message is written down: "error sending request for url
+/// (https://api.example.com)" tells a reader nothing they can act on, while the
+/// same error with `tcp connect error: Connection refused` appended tells them
+/// the service was not listening.
+pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut message = error.to_string();
+    let mut source = std::error::Error::source(error);
+    while let Some(cause) = source {
+        let text = cause.to_string();
+        if !text.is_empty() && !message.contains(&text) {
+            message.push_str(": ");
+            message.push_str(&text);
+        }
+        source = std::error::Error::source(cause);
+    }
+    message
+}
+
+#[cfg(test)]
+mod tests {
+    use super::error_chain;
+
+    #[derive(Debug)]
+    struct Cause(&'static str);
+
+    impl std::fmt::Display for Cause {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for Cause {}
+
+    #[derive(Debug)]
+    struct Outer {
+        cause: Cause,
+        repeated: bool,
+    }
+
+    impl std::fmt::Display for Outer {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("error sending request for url (https://api.deepseek.com)")?;
+            if self.repeated {
+                f.write_str(": operation timed out")?;
+            }
+            Ok(())
+        }
+    }
+
+    impl std::error::Error for Outer {
+        fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+            Some(&self.cause)
+        }
+    }
+
+    #[test]
+    fn an_error_names_the_reason_behind_it() {
+        let error = Outer {
+            cause: Cause("operation timed out"),
+            repeated: false,
+        };
+        assert_eq!(
+            error_chain(&error),
+            "error sending request for url (https://api.deepseek.com): operation timed out"
+        );
+    }
+
+    #[test]
+    fn a_reason_already_in_the_message_is_not_written_twice() {
+        let error = Outer {
+            cause: Cause("operation timed out"),
+            repeated: true,
+        };
+        assert_eq!(
+            error_chain(&error),
+            "error sending request for url (https://api.deepseek.com): operation timed out"
+        );
+    }
+}

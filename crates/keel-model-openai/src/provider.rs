@@ -137,7 +137,7 @@ impl ModelProvider for OpenAiProvider {
                 }
                 Err(error) => {
                     let retryable = error.is_timeout() || error.is_connect() || error.is_request();
-                    let error = ModelError::provider(error.to_string());
+                    let error = ModelError::request(&error, retryable);
                     if retryable && attempt + 1 < attempts {
                         backoff(cancel, attempt).await?;
                         attempt += 1;
@@ -152,8 +152,17 @@ impl ModelProvider for OpenAiProvider {
     }
 }
 
+/// First wait between two attempts of the same request (ADR 0075).
+///
+/// Half a second, not the 200 ms this used to start at: a connection reset, a
+/// DNS hiccup and a laptop waking from sleep all need longer than 200 ms to
+/// clear, and the driver lets one call stay silent for five minutes before it
+/// calls the call dead. A retry that waits eight seconds is inside a budget the
+/// turn already granted.
+const BACKOFF_STEP: Duration = Duration::from_millis(500);
+
 async fn backoff(cancel: &CancelToken, attempt: u32) -> Result<(), ModelError> {
-    let delay = Duration::from_millis(200u64.saturating_mul(1u64 << attempt.min(4)));
+    let delay = BACKOFF_STEP.saturating_mul(1u32 << attempt.min(4));
     tokio::select! {
         _ = cancel.cancelled() => Err(ModelError::new(
             ErrorCode::Cancelled,
@@ -217,9 +226,7 @@ async fn read_stream(
             }
             Ok(None) => break,
             Err(error) => {
-                let _ = tx
-                    .send(Err(ModelError::stream_cut(error.to_string())))
-                    .await;
+                let _ = tx.send(Err(ModelError::stream_io(&error))).await;
                 return;
             }
         }

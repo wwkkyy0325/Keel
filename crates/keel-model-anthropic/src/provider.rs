@@ -121,7 +121,7 @@ impl ModelProvider for AnthropicProvider {
                 }
                 Err(error) => {
                     let retryable = error.is_timeout() || error.is_connect() || error.is_request();
-                    let error = ModelError::provider(error.to_string());
+                    let error = ModelError::request(&error, retryable);
                     if retryable && attempt + 1 < attempts {
                         backoff(cancel, attempt).await?;
                         continue;
@@ -135,8 +135,13 @@ impl ModelProvider for AnthropicProvider {
     }
 }
 
+/// The wait between two attempts of the same request (ADR 0075). Half a second,
+/// doubled per attempt: a reset connection and a DNS hiccup need seconds to
+/// clear, and the driver grants one call five minutes of silence anyway.
+const BACKOFF_STEP: Duration = Duration::from_millis(500);
+
 async fn backoff(cancel: &CancelToken, attempt: u32) -> Result<(), ModelError> {
-    let delay = Duration::from_millis(200u64.saturating_mul(1u64 << attempt.min(4)));
+    let delay = BACKOFF_STEP.saturating_mul(1u32 << attempt.min(4));
     tokio::select! {
         _ = cancel.cancelled() => Err(ModelError::new(
             ErrorCode::Cancelled,
@@ -187,9 +192,7 @@ async fn read_stream(
             }
             Ok(None) => break,
             Err(error) => {
-                let _ = tx
-                    .send(Err(ModelError::stream_cut(error.to_string())))
-                    .await;
+                let _ = tx.send(Err(ModelError::stream_io(&error))).await;
                 return;
             }
         }

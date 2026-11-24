@@ -184,6 +184,42 @@ async fn spawn_recorded(
     (format!("http://{address}/v1"), bodies)
 }
 
+/// Accepts `hang_up` connections and drops each one after reading its request
+/// without writing a word back; every connection after that gets `response`.
+/// A server that closes the connection after reading is what a reset link looks
+/// like from here: the request went out, the response head never did.
+async fn spawn_hangups_then(
+    hang_up: usize,
+    status: &'static str,
+    content_type: &'static str,
+    body: &'static str,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut owed = hang_up;
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            read_request_body(&mut socket).await;
+            if owed > 0 {
+                owed -= 1;
+                drop(socket);
+                continue;
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = socket.write_all(response.as_bytes()).await;
+            let _ = socket.shutdown().await;
+            return;
+        }
+    });
+    format!("http://{address}/v1")
+}
+
 /// Reads one HTTP request off `socket` and returns its body.
 async fn read_request_body(socket: &mut tokio::net::TcpStream) -> String {
     let mut request = Vec::new();
@@ -484,4 +520,58 @@ async fn an_output_limit_stop_is_reported_as_such() {
         "{}",
         error.message
     );
+}
+
+#[tokio::test]
+async fn a_connection_closed_before_an_answer_names_the_reason() {
+    let url = spawn_hangups_then(1, "200 OK", "text/event-stream", "").await;
+    let error = provider_with_retries(url, 0)
+        .stream(request(), &CancelToken::new())
+        .await
+        .unwrap_err();
+
+    assert_eq!(error.code, ErrorCode::ModelProvider);
+    assert!(error.retryable, "{}", error.message);
+    // A turn shows the message and nothing of the source chain, so the reason
+    // has to be inside the message: "error sending request for url (…)" alone
+    // tells a reader nothing they can act on (ADR 0074). The reason reqwest
+    // keeps in its source is "connection closed before message completed".
+    assert!(
+        error
+            .message
+            .contains("error sending request for url (http://"),
+        "{}",
+        error.message
+    );
+    assert!(
+        error
+            .message
+            .contains("connection closed before message completed"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn a_connection_closed_before_an_answer_is_sent_again() {
+    let url = spawn_hangups_then(
+        1,
+        "200 OK",
+        "text/event-stream",
+        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":null}]}\n\n\
+         data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n\
+         data: [DONE]\n\n",
+    )
+    .await;
+    let stream = provider_with_retries(url, 1)
+        .stream(request(), &CancelToken::new())
+        .await
+        .expect("the second attempt is answered");
+    let chunks = collect(stream).await;
+
+    assert!(chunks.iter().any(|chunk| matches!(
+        chunk,
+        Ok(ModelChunk::TextDelta(text)) if text == "hello"
+    )));
+    assert!(!chunks.iter().any(|chunk| chunk.is_err()));
 }
