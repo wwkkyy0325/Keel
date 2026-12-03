@@ -217,14 +217,17 @@ async fn a_new_turn_starts_with_an_empty_memo() {
 }
 
 #[tokio::test]
-async fn a_directory_listing_runs_once() {
+async fn a_read_only_command_runs_once() {
+    // `whoami` is a program the read-only classifier knows and every platform
+    // ships. The fixture used to be `ls`, which is not a program on Windows: the
+    // call failed with `program not found` and the memo was never reached.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("a.txt"), "x").unwrap();
-    let registry = registry(vec![Arc::new(ShellTool::new(vec!["ls".to_owned()]))]);
+    let registry = registry(vec![Arc::new(ShellTool::new(vec!["whoami".to_owned()]))]);
     let (dispatcher, events) = dispatcher(registry, dir.path());
 
     let mut args = ToolArgs::new();
-    args.insert("program", ArgValue::String("ls".to_owned()));
+    args.insert("program", ArgValue::String("whoami".to_owned()));
     let listing = |id: u64| ToolCallRequest {
         id: ToolCallId::new(id),
         name: "shell".to_owned(),
@@ -249,7 +252,7 @@ async fn a_directory_listing_runs_once() {
             .collect::<Vec<_>>()
     );
     let first = results[0].content().unwrap_or_default();
-    assert!(first.contains("a.txt"), "{first}");
+    assert!(!first.trim().is_empty(), "{first}");
     assert_eq!(results[1].content(), Some(first));
     assert_eq!(reused_flags(&events, "shell"), vec![false, true]);
 }
