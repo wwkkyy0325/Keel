@@ -263,6 +263,10 @@ pub struct TurnDriver<M> {
     /// `<workspace>/.keel/outputs`.
     outputs_dir: Option<PathBuf>,
     todos: Option<Arc<Mutex<TodoList>>>,
+    /// The list revision this turn opened with. A model edit moves it, which is
+    /// how `unfinished_todos` tells an inherited list from one this turn is
+    /// working (ADR 0076).
+    todo_revision_at_start: AtomicU32,
     background: Option<Arc<dyn BackgroundTasks>>,
     options: KernelOptions,
     /// Pressure read on the previous turn; the summary update happens before
@@ -324,6 +328,7 @@ impl<M: ModelProvider> TurnDriver<M> {
             summarizer: None,
             outputs_dir: None,
             todos: config.todos,
+            todo_revision_at_start: AtomicU32::new(0),
             background: config.background,
             options: config.options,
             last_level: Mutex::new(PressureLevel::Green),
@@ -532,17 +537,25 @@ impl<M: ModelProvider> TurnDriver<M> {
         // the next user input is new work and gets a fresh list. A host lock
         // is never cleared here.
         if let Some(todos) = &self.todos {
-            let reset = {
+            let (reset, revision) = {
                 let mut todos = todos
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if todos.state.is_closed() && !todos.locked {
                     todos.reset();
-                    Some((todos.revision, todos.state.as_str().to_owned()))
+                    (
+                        Some((todos.revision, todos.state.as_str().to_owned())),
+                        todos.revision,
+                    )
                 } else {
-                    None
+                    (None, todos.revision)
                 }
             };
+            // Items an earlier turn left open are context, not work. The
+            // revision this turn opens with is what marks them untouched: a
+            // model that takes one up edits the list and moves it.
+            self.todo_revision_at_start
+                .store(revision, Ordering::Relaxed);
             if let Some((revision, state)) = reset {
                 self.events.append(Event::TodoUpdated {
                     turn_id,
@@ -680,6 +693,16 @@ impl<M: ModelProvider> TurnDriver<M> {
                 pending: &pending,
                 verified,
             });
+
+        // Whatever is still open belongs to the request that just ended. The
+        // next question gets answered on its own terms, not as the remainder of
+        // this one (ADR 0076).
+        if let Some(todos) = &self.todos {
+            todos
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .carry_leftovers();
+        }
 
         TurnOutcome {
             turn_id,
@@ -2176,13 +2199,21 @@ impl<M: ModelProvider> TurnDriver<M> {
     }
 
     /// The prompt that restarts a turn whose model stopped early, or `None`
-    /// when the task list is closed or has nothing left to do.
+    /// when the task list is closed, has nothing left to do, or holds only what
+    /// an earlier turn left open.
     fn unfinished_todos(&self) -> Option<(u32, String)> {
         let handle = self.todos.as_ref()?;
         let list = handle
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         if list.state != TodoState::Active {
+            return None;
+        }
+        // A list carried in from a finished turn is not this turn's work. It is
+        // still pinned in the context, so the model can read it and take an
+        // item up — that edit moves the revision, and the driver resumes
+        // driving the list on the next round.
+        if list.carried && list.revision == self.todo_revision_at_start.load(Ordering::Relaxed) {
             return None;
         }
         let pending: Vec<_> = list

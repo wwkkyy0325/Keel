@@ -115,6 +115,11 @@ pub struct TodoList {
     pub state: TodoState,
     /// A locked list keeps host items fixed; model edits still move statuses.
     pub locked: bool,
+    /// Items a finished turn left open. They stay in the list and in the pinned
+    /// task state, but they are not an order to restart the next turn: a new
+    /// question is not the old one. See `carry_leftovers` (ADR 0076).
+    #[serde(default)]
+    pub carried: bool,
     /// The list closed because its last item became terminal, not because a
     /// caller asked for that outcome. A model add or status change reopens
     /// such a list; an explicit `close` makes it terminal (ADR 0046).
@@ -180,7 +185,23 @@ impl TodoList {
         self.items.clear();
         self.state = TodoState::Active;
         self.auto_closed = false;
+        self.carried = false;
         self.revision = self.revision.saturating_add(1);
+    }
+
+    /// Records that the turn which owned this list ended with items still open.
+    ///
+    /// The items are kept: a user who says "continue" still finds them pinned,
+    /// and a model that touches the list moves `revision`, which is how the
+    /// driver tells an inherited list from a busy one. What the flag removes is
+    /// the obligation — the next turn answers its own question instead of
+    /// finishing the previous one.
+    pub fn carry_leftovers(&mut self) {
+        self.carried = !self.state.is_closed()
+            && self
+                .items
+                .iter()
+                .any(|item| matches!(item.status, TodoStatus::Pending | TodoStatus::InProgress));
     }
 
     /// A list that closed itself is open for a model continuation; a list a
@@ -385,6 +406,12 @@ impl TodoList {
         match self.state {
             TodoState::Active => {
                 let mut text = String::from("[tasks]\n");
+                if self.carried {
+                    text.push_str(
+                        "carried from an earlier request: not this turn's work unless the \
+                         user asks for it\n",
+                    );
+                }
                 if let Some(current) = self.current() {
                     text.push_str(&format!("current: #{} {}\n", current.id, current.text));
                 }
@@ -622,5 +649,44 @@ mod tests {
             todos.close(TodoState::Failed),
             Err(TodoError::AlreadyClosed(TodoState::Abandoned))
         );
+    }
+
+    #[test]
+    fn leftovers_are_marked_only_while_an_item_is_open() {
+        let mut todos = TodoList::new();
+        assert!(!todos.carried, "a fresh list carries nothing");
+
+        let id = todos.add_model("write the loader").unwrap();
+        todos.carry_leftovers();
+        assert!(todos.carried, "the turn ended with the item still pending");
+        assert!(
+            todos.render().contains("carried from an earlier request"),
+            "{}",
+            todos.render()
+        );
+
+        todos.update_status(id, TodoStatus::Completed).unwrap();
+        todos.carry_leftovers();
+        assert!(!todos.carried, "nothing is left to carry");
+
+        todos.add_model("and the tests").unwrap();
+        todos.carry_leftovers();
+        assert!(todos.carried);
+
+        todos.close(TodoState::Abandoned).unwrap();
+        todos.carry_leftovers();
+        assert!(!todos.carried, "a closed list carries nothing");
+    }
+
+    #[test]
+    fn a_reset_list_carries_nothing() {
+        let mut todos = TodoList::new();
+        todos.add_model("one").unwrap();
+        todos.carry_leftovers();
+        assert!(todos.carried);
+
+        todos.reset();
+        assert!(!todos.carried, "the next task starts unencumbered");
+        assert!(!todos.render().contains("carried from an earlier request"));
     }
 }

@@ -1970,6 +1970,182 @@ async fn a_closed_task_list_resets_when_the_next_turn_starts() {
 }
 
 #[tokio::test]
+async fn a_task_list_carried_from_an_earlier_turn_does_not_restart_the_next_turn() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(EventLog::new());
+    let config = common::runtime_config(&["echo"], 4, PermissionLevel::WorkspaceAuto);
+    let todos = Arc::new(Mutex::new(TodoList::new()));
+    {
+        let mut list = todos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.add_model("write the loader").unwrap();
+        list.add_model("fetch the history").unwrap();
+    }
+    let model = MockModel::new(vec![
+        MockStep::Text("the first request ran out of calls here.".to_owned()),
+        MockStep::Text("whether ai stock forecasts can be an advertising claim".to_owned()),
+    ]);
+    // The first request runs out of calls with both items still open — the
+    // state the incident left behind: a task list with work nobody finished.
+    let mut tight = common::test_limits();
+    tight.max_model_calls = 1;
+    let first_driver = common::build_driver_with_todos(
+        model,
+        config.clone(),
+        events.clone(),
+        dir.path(),
+        tight,
+        todos.clone(),
+    );
+
+    let first = first_driver.run("do both items", CancelToken::new()).await;
+    assert!(first.is_done(), "{first:?}");
+    {
+        let list = todos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            list.carried,
+            "a turn that ends with items open leaves them carried"
+        );
+        assert_eq!(list.items.len(), 2, "the items are kept, not thrown away");
+    }
+
+    // A later request, on a driver with a full call budget — the list is
+    // restored across the restart, so this is also the reloaded-session case.
+    let model = MockModel::new(vec![
+        MockStep::Text("whether ai stock forecasts can be an advertising claim".to_owned()),
+        MockStep::Text("the loader is written and the history is fetched".to_owned()),
+    ]);
+    let second_driver = common::build_driver_with_todos(
+        model,
+        config,
+        events.clone(),
+        dir.path(),
+        common::test_limits(),
+        todos.clone(),
+    );
+
+    let second = second_driver
+        .run(
+            "can ai predict the stock market as a selling point",
+            CancelToken::new(),
+        )
+        .await;
+    assert!(second.is_done(), "{second:?}");
+    assert_eq!(
+        second.answer.body.trim(),
+        "whether ai stock forecasts can be an advertising claim",
+        "the new question is answered instead of the old list being finished"
+    );
+    let continued = events
+        .for_turn(second.turn_id)
+        .iter()
+        .filter(|record| matches!(record.event, Event::TurnContinued { .. }))
+        .count();
+    assert_eq!(
+        continued, 0,
+        "a carried list does not restart the next turn"
+    );
+}
+
+/// A model that takes an inherited item up on its first call and closes the
+/// list on its second: the shape of a model that reads the pinned list and
+/// decides to finish what an earlier turn left open.
+struct ResumingModel {
+    inner: MockModel,
+    todos: Arc<Mutex<TodoList>>,
+    calls: Arc<Mutex<u32>>,
+}
+
+#[async_trait]
+impl ModelProvider for ResumingModel {
+    async fn stream(
+        &self,
+        request: ModelRequest,
+        cancel: &CancelToken,
+    ) -> Result<ModelStream, ModelError> {
+        let call = {
+            let mut calls = self
+                .calls
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            *calls += 1;
+            *calls
+        };
+        {
+            let mut list = self
+                .todos
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if call == 1 {
+                let taken = list
+                    .items
+                    .iter()
+                    .find(|item| item.status == TodoStatus::Pending)
+                    .map(|item| item.id);
+                if let Some(id) = taken {
+                    list.update_status(id, TodoStatus::InProgress)
+                        .expect("the pending item can be taken up");
+                }
+            } else {
+                let ids: Vec<u32> = list.items.iter().map(|item| item.id).collect();
+                for id in ids {
+                    list.update_status(id, TodoStatus::Completed)
+                        .expect("the item can be completed");
+                }
+            }
+        }
+        self.inner.stream(request, cancel).await
+    }
+}
+
+#[tokio::test]
+async fn a_carried_task_list_resumes_once_the_model_takes_an_item_up() {
+    let dir = tempfile::tempdir().unwrap();
+    let events = Arc::new(EventLog::new());
+    let config = common::runtime_config(&["echo"], 4, PermissionLevel::WorkspaceAuto);
+    let todos = Arc::new(Mutex::new(TodoList::new()));
+    {
+        let mut list = todos
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        list.add_model("write the loader").unwrap();
+        list.add_model("fetch the history").unwrap();
+        list.carry_leftovers();
+        assert!(list.carried);
+    }
+    let model = ResumingModel {
+        inner: MockModel::new(vec![
+            MockStep::Text("I will take the first item up.".to_owned()),
+            MockStep::Text("all items are done".to_owned()),
+        ]),
+        todos: todos.clone(),
+        calls: Arc::new(Mutex::new(0)),
+    };
+    let driver = common::build_driver_with_todos(
+        model,
+        config,
+        events.clone(),
+        dir.path(),
+        common::test_limits(),
+        todos,
+    );
+
+    let outcome = driver.run("continue", CancelToken::new()).await;
+
+    assert!(outcome.is_done(), "{outcome:?}");
+    assert_eq!(outcome.answer.body, "all items are done");
+    let continued = events
+        .for_turn(outcome.turn_id)
+        .iter()
+        .filter(|record| matches!(record.event, Event::TurnContinued { .. }))
+        .count();
+    assert_eq!(continued, 1, "taking an item up re-arms the driver");
+}
+
+#[tokio::test]
 async fn the_turn_budget_forces_the_final_call_without_telling_the_model() {
     let dir = tempfile::tempdir().unwrap();
     let events = Arc::new(EventLog::new());

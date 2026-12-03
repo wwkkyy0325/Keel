@@ -68,6 +68,13 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   reader never sees one sentence twice (ADR 0075). The retry backoff is
   second-scale now — 500 ms doubled per attempt — where it used to spend its
   whole window in 600 ms, which suits a proxy hiccup and not a reset connection.
+- A task list a finished turn left open is context, not work (ADR 0076).
+  `TodoList` records `carried` when the turn ends with a pending or in-progress
+  item, `render` says the block came from an earlier request, and the driver no
+  longer appends "The task list still has unfinished items … continue" for a
+  list whose revision has not moved since the turn opened. The items stay
+  pinned, and a model that edits the list re-arms the driver, so "continue"
+  still finishes them while a new question is answered as a new question.
 
 ### Evidence
 
@@ -110,6 +117,13 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   not allowlisted: the verifier root carried a `\\?\` prefix and the joined
   program path did not. The verifier now canonicalizes both before the
   containment check.
+- The reported failure reproduced inside the kernel: a second turn over a list
+  the first turn had left open answered with that turn's completion report —
+  "the loader is written and the history is fetched" — instead of the question.
+  `a_task_list_carried_from_an_earlier_turn_does_not_restart_the_next_turn`
+  fails without the guard and passes with it;
+  `a_carried_task_list_resumes_once_the_model_takes_an_item_up` keeps the
+  continuation path working.
 
 ### Dependencies
 
