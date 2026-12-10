@@ -14,10 +14,13 @@ pub struct PendingItem {
 
 /// The user-visible result of a turn, edited as the turn progresses.
 ///
-/// The body is the latest text-only assistant round; it is replaced, never
-/// concatenated, so narration is not mistaken for the answer. The structured
-/// fields accumulate: changes come from tool calls the kernel saw, pending
-/// items from deferred work, and verification from the kernel verifier.
+/// The body is every round of assistant text in this turn, in the order the
+/// model wrote it, rounds separated by a blank line. A round that goes on to
+/// call a tool is part of it: findings written before the next call are
+/// results too, and keeping only the last round threw them away (ADR 0089).
+/// The structured fields accumulate: changes come from tool calls the kernel
+/// saw, pending items from deferred work, and verification from the kernel
+/// verifier.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Answer {
     /// Number of body revisions in this turn.
@@ -43,6 +46,24 @@ impl Answer {
             return;
         }
         self.body = text.to_owned();
+        self.revision = self.revision.saturating_add(1);
+        self.missing = false;
+    }
+
+    /// Appends one round of the turn to the body.
+    ///
+    /// Rounds keep the order the model wrote them in and are separated by a
+    /// blank line, so a report written before a tool call is still readable as
+    /// its own paragraph. Whitespace-only rounds add nothing.
+    pub fn append_body(&mut self, text: &str) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if !self.body.is_empty() {
+            self.body.push_str("\n\n");
+        }
+        self.body.push_str(text);
         self.revision = self.revision.saturating_add(1);
         self.missing = false;
     }
@@ -75,13 +96,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_body_is_replaced_not_concatenated() {
+    fn setting_a_body_replaces_it() {
         let mut answer = Answer::new();
         answer.set_body("first");
         answer.set_body("second");
 
         assert_eq!(answer.body, "second");
         assert_eq!(answer.revision, 2);
+    }
+
+    #[test]
+    fn every_round_joins_the_body_in_order() {
+        let mut answer = Answer::new();
+        answer.append_body("checking the two sources");
+        answer.append_body("  ");
+        answer.append_body("the sources agree");
+
+        assert_eq!(
+            answer.body,
+            "checking the two sources\n\nthe sources agree"
+        );
+        assert_eq!(answer.revision, 2, "a whitespace-only round adds nothing");
+        assert!(!answer.missing);
+    }
+
+    #[test]
+    fn a_fallback_body_replaces_the_rounds() {
+        let mut answer = Answer::new();
+        answer.append_body("a partial report");
+        answer.set_body("the wrap-up report");
+
+        assert_eq!(answer.body, "the wrap-up report");
     }
 
     #[test]

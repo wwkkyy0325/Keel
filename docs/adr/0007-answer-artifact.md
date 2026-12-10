@@ -4,6 +4,9 @@
 
 Accepted. Version 1: kernel projection, no model-driven editor.
 
+Items 2 and 9 are superseded by ADR 0089: `body` holds every round of the
+turn, in order, and the last-round rule is gone. Items 3–8 stand.
+
 ## Context
 
 `TurnOutcome.text` is every assistant text delta concatenated over the turn.
@@ -26,9 +29,12 @@ message may be narration, and earlier results would be lost.
    }
    ```
 
-2. `body` is the latest assistant round that carried no tool call and no
+2. ~~`body` is the latest assistant round that carried no tool call and no
    interaction. A later round replaces it; text is never concatenated. Text
-   sent together with a tool call is narration and never enters the body.
+   sent together with a tool call is narration and never enters the body.~~
+   Superseded by ADR 0089: the body is every round of the turn, joined in the
+   order the model wrote it, because the findings of a lookup are spent in the
+   rounds that call a tool.
 3. `changes` accumulates artifacts the kernel observed the turn write. The
    kernel uses its own tool-call record, not the model's claim, and keeps one
    entry per path.
@@ -43,7 +49,8 @@ message may be narration, and earlier results would be lost.
    CLI does so as of this ADR.
 9. There is no model-driven editor in version 1. A reserved control tool for
    incremental edits is deferred until an eval shows the last text round losing
-   an earlier conclusion.
+   an earlier conclusion. That eval exists now — 130 of 169 stored turns — and
+   ADR 0089 answers it without a tool, by keeping the rounds.
 
 ## Consequences
 
@@ -54,8 +61,8 @@ message may be narration, and earlier results would be lost.
 - `missing` makes an empty turn observable instead of silently `Done`.
 - The answer is per turn. Persisting it across turns belongs to the segment
   work; this ADR deliberately does not add it yet.
-- Tests can assert the answer independently of the transcript, including that
-  narration is excluded.
+- Tests can assert the answer independently of the transcript. Since ADR 0089
+  that includes the rounds that narrated a tool call, which used to be excluded.
 
 ## Alternatives rejected
 

@@ -1407,7 +1407,7 @@ async fn tools_are_not_dispatched_on_the_final_call() {
 }
 
 #[tokio::test]
-async fn narration_is_not_the_answer() {
+async fn every_round_of_the_turn_is_the_answer() {
     let dir = tempfile::tempdir().unwrap();
     let events = Arc::new(EventLog::new());
     let config = common::runtime_config(&["echo"], 4, PermissionLevel::WorkspaceAuto);
@@ -1426,8 +1426,8 @@ async fn narration_is_not_the_answer() {
 
     let outcome = driver.run("hi", CancelToken::new()).await;
     assert!(outcome.is_done());
-    assert_eq!(outcome.answer.body, "the result");
-    assert_eq!(outcome.answer.revision, 1);
+    assert_eq!(outcome.answer.body, "let me check\n\nthe result");
+    assert_eq!(outcome.answer.revision, 2);
     assert!(outcome.text.contains("let me check"));
 }
 
@@ -1452,7 +1452,7 @@ async fn written_files_are_recorded_in_the_answer() {
 
     let outcome = driver.run("write a note", CancelToken::new()).await;
     assert!(outcome.is_done());
-    assert_eq!(outcome.answer.body, "wrote note.txt");
+    assert_eq!(outcome.answer.body, "writing the note\n\nwrote note.txt");
     assert_eq!(outcome.answer.changes.len(), 1);
     assert_eq!(outcome.answer.changes[0].path, "note.txt");
     assert!(dir.path().join("note.txt").exists());
@@ -1922,7 +1922,10 @@ async fn a_turn_continues_while_the_task_list_has_unfinished_items() {
     let outcome = driver.run("do both items", CancelToken::new()).await;
 
     assert!(outcome.is_done(), "{outcome:?}");
-    assert_eq!(outcome.answer.body, "all items are done");
+    assert_eq!(
+        outcome.answer.body,
+        "I will start with the first item.\n\nall items are done"
+    );
     let continued: Vec<_> = events
         .for_turn(outcome.turn_id)
         .into_iter()
@@ -2136,7 +2139,10 @@ async fn a_carried_task_list_resumes_once_the_model_takes_an_item_up() {
     let outcome = driver.run("continue", CancelToken::new()).await;
 
     assert!(outcome.is_done(), "{outcome:?}");
-    assert_eq!(outcome.answer.body, "all items are done");
+    assert_eq!(
+        outcome.answer.body,
+        "I will take the first item up.\n\nall items are done"
+    );
     let continued = events
         .for_turn(outcome.turn_id)
         .iter()

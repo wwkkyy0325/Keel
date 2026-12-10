@@ -98,10 +98,11 @@ one at a time. Summarization is blocked on
 
 ## Answer artifact (ADR 0007)
 
-- [x] Turn answer as a separate artifact: body from the latest text-only
-      round, kernel-observed changes, deferred items, verification, wrap-up
-      notes, `missing` when empty — verify: narration is excluded, a written
-      file appears in `changes`, and a text-less turn is marked missing
+- [x] Turn answer as a separate artifact: body from every round of the turn
+      (ADR 0089; before it, the latest text-only round), kernel-observed
+      changes, deferred items, verification, wrap-up notes, `missing` when
+      empty — verify: a round written before a tool call is in the body, a
+      written file appears in `changes`, and a text-less turn is marked missing
 
 ## L4 and storage design
 

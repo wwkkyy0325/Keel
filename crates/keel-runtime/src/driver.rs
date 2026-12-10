@@ -1617,6 +1617,13 @@ impl<M: ModelProvider> TurnDriver<M> {
                 stats.awaiting_wrap_up = false;
             }
 
+            // Every round of the turn is the answer, not only the last one. A
+            // round that goes on to call a tool reported what it had found
+            // before that call; keeping only the final round threw those
+            // findings away, and a turn that ended on a tool call kept no
+            // answer at all (ADR 0089).
+            stats.answer.append_body(&round_text);
+
             // Tools were disabled for the final call. If the model asked for
             // one anyway, ignore it and keep any text it produced.
             if final_call && (!calls.is_empty() || !pending_interactions.is_empty()) {
@@ -1974,7 +1981,8 @@ impl<M: ModelProvider> TurnDriver<M> {
                 }
             }
 
-            stats.answer.set_body(&round_text);
+            // The body already holds this round: it was appended above, with
+            // every round before it (ADR 0089).
             self.step(fsm, turn_id, TurnEvent::DoneSignal)?;
             let should_verify = self
                 .acceptance

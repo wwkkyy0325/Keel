@@ -75,9 +75,26 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   list whose revision has not moved since the turn opened. The items stay
   pinned, and a model that edits the list re-arms the driver, so "continue"
   still finishes them while a new question is answered as a new question.
+- Every round of a turn lands in the answer, not only the last one (ADR 0089).
+  A round that went on to call a tool kept what the model had found before that
+  call, and the driver discarded all of it: `Answer.body` was the latest
+  text-only round, replaced and never joined, so a lookup turn answered with
+  its closing paragraph and lost the findings the paragraph summarised. Of the
+  169 turns the reference host has stored, 130 kept an answer under a tenth of
+  what their tools returned. `Answer::append_body` joins the rounds in the
+  order the model wrote them, a blank line between; `set_body` stays for the
+  wrap-up and cancelled fallbacks, which write one whole body.
 
 ### Evidence
 
+- The 169 turns stored under `%USERPROFILE%\.keelson\sessions` were the
+  measurement behind ADR 0089: 130 answers under a tenth of their tool output,
+  the widest `c129015febcb5825` turn 9 at 122 calls, 279 810 characters of tool
+  output and 2 738 characters of answer. `narration_is_not_the_answer` asserted
+  the old rule and is now `every_round_of_the_turn_is_the_answer` (two rounds,
+  body `"let me check\n\nthe result"`, revision 2); three more turn tests that
+  asserted a single-round body now expect the joined one.
+  `cargo test --workspace` is green.
 - The 495 KB conversation counted 15,578 terms in one segment, 162 KB of the
   file, of which ten thousand were two-character CJK bigrams and the rest line
   numbers, hashes and identifiers such as
