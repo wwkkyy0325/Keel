@@ -14,8 +14,8 @@ use keel_core::{
     ToolResult, ToolSchema, TurnId,
 };
 use keel_runtime::{
-    EchoTool, EventLog, InteractionBroker, LocalTrashStore, PermissionEngine, ReadFileTool,
-    ToolDispatcher, ToolRegistry, TrashStore, WriteFileTool,
+    EchoTool, EditFileTool, EventLog, InteractionBroker, LocalTrashStore, PermissionEngine,
+    ReadFileTool, ToolDispatcher, ToolRegistry, TrashStore, WriteFileTool,
 };
 
 #[derive(Default)]
@@ -312,6 +312,57 @@ async fn a_confirmation_shows_what_the_call_would_change() {
     assert_eq!(prompts.len(), 1, "one card is drawn");
     assert!(prompts[0].contains("- 2 old"), "{}", prompts[0]);
     assert!(prompts[0].contains("+ 2 new"), "{}", prompts[0]);
+}
+
+/// The same wiring with the real tool: the card must show the file's own
+/// lines, not a placeholder the fake tool made up.
+#[tokio::test]
+async fn an_edit_waiting_for_approval_shows_the_lines_it_would_move() {
+    let dir = tempfile::tempdir().unwrap();
+    let outside = dir.path().join("..").join("outside-edit.txt");
+    std::fs::write(&outside, "alpha\nbeta\n").unwrap();
+    let trash: Arc<dyn TrashStore> = Arc::new(LocalTrashStore::new(dir.path().to_path_buf()));
+    let registry = registry(vec![Arc::new(EditFileTool::new(trash))]);
+    let (dispatcher, events) = dispatcher(
+        registry,
+        dir.path(),
+        Duration::from_secs(1),
+        PermissionLevel::WorkspaceAuto,
+    );
+    let port = Arc::new(RecordingPort {
+        prompts: Mutex::new(Vec::new()),
+    });
+    let broker = Arc::new(InteractionBroker::new(
+        port.clone(),
+        InteractionPolicy::default(),
+        events,
+    ));
+    let dispatcher = dispatcher.with_interactions(broker);
+    let mut args = ToolArgs::new();
+    args.insert("path", ArgValue::String(outside.display().to_string()));
+    args.insert("old", ArgValue::String("beta".to_owned()));
+    args.insert("new", ArgValue::String("gamma".to_owned()));
+
+    let results = dispatcher
+        .dispatch(
+            TurnId::new(1),
+            vec![call(1, "edit_file", args)],
+            &visible(&["edit_file"]),
+            &CancelToken::new(),
+        )
+        .await;
+
+    assert!(results[0].is_success(), "{:?}", results[0].error());
+    let prompts = port
+        .prompts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(prompts.len(), 1, "one card is drawn");
+    assert!(prompts[0].contains("- 2 beta"), "{}", prompts[0]);
+    assert!(prompts[0].contains("+ 2 gamma"), "{}", prompts[0]);
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "alpha\ngamma\n");
+    std::fs::remove_file(&outside).ok();
 }
 
 fn registry(tools: Vec<Arc<dyn Tool>>) -> Arc<ToolRegistry> {
