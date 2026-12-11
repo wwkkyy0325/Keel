@@ -92,6 +92,14 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   seven as the answer, so the reader's first screen was coordination text. A
   host shows the commentary beside the tool rows it interrupted; `body` still
   holds every round, so no reader loses one.
+- A confirmation for a write shows the lines it moves (ADR 0092).
+  `edit_file`, `multi_edit`, `apply_edits` and `write_file` answered the card
+  with a path and no detail, so `Allow this edit?` was answered blind. `Tool`
+  gains `change_preview`, which the dispatcher calls only in the branch that is
+  about to ask, with the resolved path: the numbered lines removed and added,
+  how many places matched, or — for a snippet that no longer matches — the fact
+  that the edit would fail. The preview is display text, never an authorization
+  input, and it does not record a read in the ledger.
 
 ### Evidence
 

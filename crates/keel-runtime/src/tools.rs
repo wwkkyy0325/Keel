@@ -2014,6 +2014,14 @@ impl Tool for WriteFileTool {
         }])
     }
 
+    /// A whole-file write has no hunk, so the card says how the file changes
+    /// shape and where the first difference is.
+    fn change_preview(&self, args: &ToolArgs, path: &Path) -> Option<String> {
+        let content = args.require_str("content").ok()?;
+        let existing = std::fs::read_to_string(path).ok();
+        Some(rewrite_preview(existing.as_deref(), content))
+    }
+
     async fn call(&self, args: ToolArgs, ctx: &ToolCtx) -> ToolResult {
         if ctx.cancel.is_cancelled() {
             return ToolResult::failure(ctx.call_id, "write_file", ToolError::cancelled());
@@ -2203,6 +2211,16 @@ impl Tool for EditFileTool {
             path: Some(PathBuf::from(path)),
             detail: None,
         }])
+    }
+
+    /// The card answers "allow this edit?", so it shows the lines the
+    /// replacement moves, not only the file it moves them in.
+    fn change_preview(&self, args: &ToolArgs, path: &Path) -> Option<String> {
+        let old = args.require_str("old").ok()?;
+        let new = args.require_str("new").ok()?;
+        let replace_all = matches!(args.get("replace_all"), Some(ArgValue::Boolean(true)));
+        let content = read_for_preview(path)?;
+        Some(replacement_preview(&content, old, new, replace_all))
     }
 
     async fn call(&self, args: ToolArgs, ctx: &ToolCtx) -> ToolResult {
@@ -2445,6 +2463,140 @@ fn at_lines(lines: &[usize]) -> String {
     }
 }
 
+/// How many lines of each side a confirmation preview shows.
+const PREVIEW_SIDE_LINES: usize = 12;
+
+/// How many replacements of one call a confirmation preview shows.
+const PREVIEW_EDITS: usize = 3;
+
+/// Reads the target of a write for the confirmation prompt.
+///
+/// This runs only when the gate is about to ask the user, so the read is not
+/// on the path an allowed write takes. A missing, oversized or non-UTF-8 file
+/// yields no preview: the call will fail on its own terms, and the card is
+/// better off saying less than something untrue.
+fn read_for_preview(path: &Path) -> Option<String> {
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_READ_FILE_BYTES {
+        return None;
+    }
+    std::fs::read_to_string(path).ok()
+}
+
+/// One side of a preview: each line, numbered with the line it sits on.
+fn preview_side(text: &str, first_line: usize, sign: char) -> String {
+    let lines: Vec<&str> = text
+        .lines()
+        .map(|line| line.trim_end_matches('\r'))
+        .collect();
+    if lines.is_empty() {
+        return format!("{sign} (nothing)\n");
+    }
+    let mut out = String::new();
+    for (index, line) in lines.iter().take(PREVIEW_SIDE_LINES).enumerate() {
+        out.push_str(&format!("{sign} {} {line}\n", first_line + index));
+    }
+    if lines.len() > PREVIEW_SIDE_LINES {
+        out.push_str(&format!(
+            "{sign} … {} more line(s)\n",
+            lines.len() - PREVIEW_SIDE_LINES
+        ));
+    }
+    out
+}
+
+/// The lines a replacement touches, as a preview for a confirmation card.
+///
+/// "Allow this edit?" is not answerable from a path alone: the user wants to
+/// know which lines move, and a model that is about to land a snippet in the
+/// wrong region is exactly the case worth catching before the write. The
+/// numbers are the ones in the file as it is on disk now, which is what is
+/// being approved. A snippet that no longer matches says so instead of showing
+/// a diff of nothing — the edit would fail, and the card is the cheapest place
+/// to find out.
+fn replacement_preview(content: &str, old: &str, new: &str, replace_all: bool) -> String {
+    if old.is_empty() {
+        return "the snippet is empty; this edit would fail".to_owned();
+    }
+    // `apply_edit` falls back to a line-ending-normalized match, so the
+    // preview follows the same fallback: the two must not disagree about
+    // whether the edit will apply.
+    let needle = if content.contains(old) {
+        old.to_owned()
+    } else {
+        let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+        with_line_ending(old, eol)
+    };
+    let Some(at) = content.find(&needle) else {
+        return "the snippet is not in the file as it is now; this edit would fail".to_owned();
+    };
+    let start = line_of(content, at);
+    let places = content.matches(needle.as_str()).count();
+    let mut out = String::new();
+    if places > 1 {
+        out.push_str(&format!(
+            "{places} places match; {} is replaced\n",
+            if replace_all {
+                "every one"
+            } else {
+                "the first"
+            }
+        ));
+    }
+    out.push_str(&format!("line {start}:\n"));
+    out.push_str(&preview_side(&needle, start, '-'));
+    out.push_str(&preview_side(new, start, '+'));
+    out
+}
+
+/// A preview for a whole-file write: how the line count moves, and the first
+/// line that differs. A real diff of two unrelated files is the file.
+fn rewrite_preview(existing: Option<&str>, content: &str) -> String {
+    let lines = content.lines().count();
+    let Some(existing) = existing else {
+        return format!("creates a new file with {lines} line(s)");
+    };
+    let before = existing.lines().count();
+    let at = existing
+        .lines()
+        .zip(content.lines())
+        .position(|(current, wanted)| current != wanted);
+    match at {
+        Some(index) => format!(
+            "rewrites {before} line(s) as {lines}; first change at line {}:\n{}{}",
+            index + 1,
+            preview_side(existing.lines().nth(index).unwrap_or(""), index + 1, '-'),
+            preview_side(content.lines().nth(index).unwrap_or(""), index + 1, '+')
+        ),
+        None if before == lines => {
+            format!("writes the same {lines} line(s) the file already has")
+        }
+        None => format!("appends: {before} line(s) become {lines}"),
+    }
+}
+
+/// The confirmation preview for one or more exact replacements in one file.
+fn replacements_preview(
+    content: &str,
+    olds: &[String],
+    news: &[String],
+    replace_all: bool,
+) -> String {
+    let mut out = String::new();
+    for (index, old) in olds.iter().enumerate() {
+        if index == PREVIEW_EDITS {
+            out.push_str(&format!("… {} more edit(s)\n", olds.len() - PREVIEW_EDITS));
+            break;
+        }
+        if olds.len() > 1 {
+            out.push_str(&format!("edit {} of {}:\n", index + 1, olds.len()));
+        }
+        let new = news.get(index).map(String::as_str).unwrap_or("");
+        out.push_str(&replacement_preview(content, old, new, replace_all));
+    }
+    out.trim_end().to_owned()
+}
+
 /// Joins names for a result line. A `replace_all` over forty places is one
 /// fact, not forty, so the list is capped.
 fn joined_names<T: ToString>(names: &[T]) -> String {
@@ -2616,6 +2768,22 @@ impl Tool for MultiEditTool {
             path: Some(PathBuf::from(path)),
             detail: None,
         }])
+    }
+
+    /// Every replacement in this call is applied to one file before the write,
+    /// so the card shows the hunks in the order they will land.
+    fn change_preview(&self, args: &ToolArgs, path: &Path) -> Option<String> {
+        let olds = match args.get("old") {
+            Some(ArgValue::StringList(values)) if !values.is_empty() => values,
+            _ => return None,
+        };
+        let news = match args.get("new") {
+            Some(ArgValue::StringList(values)) => values,
+            _ => return None,
+        };
+        let replace_all = matches!(args.get("replace_all"), Some(ArgValue::Boolean(true)));
+        let content = read_for_preview(path)?;
+        Some(replacements_preview(&content, olds, news, replace_all))
     }
 
     async fn call(&self, args: ToolArgs, ctx: &ToolCtx) -> ToolResult {
@@ -2875,6 +3043,45 @@ impl Tool for ApplyEditsTool {
                 detail: None,
             })
             .collect())
+    }
+
+    /// One request per file, so each card shows only the hunks that land in
+    /// the file it names.
+    fn change_preview(&self, args: &ToolArgs, path: &Path) -> Option<String> {
+        let paths = match args.get("paths") {
+            Some(ArgValue::StringList(values)) => values,
+            _ => return None,
+        };
+        let olds = match args.get("old") {
+            Some(ArgValue::StringList(values)) => values,
+            _ => return None,
+        };
+        let news = match args.get("new") {
+            Some(ArgValue::StringList(values)) => values,
+            _ => return None,
+        };
+        let replace_all = matches!(args.get("replace_all"), Some(ArgValue::Boolean(true)));
+        // The request path has been resolved and confined already; the
+        // argument is whatever the model wrote, so compare by components.
+        let (mut mine_olds, mut mine_news) = (Vec::new(), Vec::new());
+        for (index, candidate) in paths.iter().enumerate() {
+            if !path.ends_with(Path::new(candidate)) {
+                continue;
+            }
+            let Some(old) = olds.get(index) else { continue };
+            mine_olds.push(old.clone());
+            mine_news.push(news.get(index).cloned().unwrap_or_default());
+        }
+        if mine_olds.is_empty() {
+            return None;
+        }
+        let content = read_for_preview(path)?;
+        Some(replacements_preview(
+            &content,
+            &mine_olds,
+            &mine_news,
+            replace_all,
+        ))
     }
 
     async fn call(&self, args: ToolArgs, ctx: &ToolCtx) -> ToolResult {
@@ -4538,5 +4745,81 @@ mod walk_budget_tests {
         assert!(!outcome.exhausted);
         assert_eq!(visited, 2);
         assert_eq!(outcome.visited, 2 + 1, "the directory itself is counted");
+    }
+}
+
+#[cfg(test)]
+mod preview_tests {
+    use super::*;
+
+    const FILE: &str = "fn main() {\n    let a = 1;\n    let b = 2;\n}\n";
+
+    #[test]
+    fn an_edit_preview_numbers_the_lines_it_moves() {
+        let preview = replacement_preview(FILE, "    let a = 1;", "    let a = 42;", false);
+
+        assert!(preview.contains("line 2:"), "{preview}");
+        assert!(preview.contains("- 2     let a = 1;"), "{preview}");
+        assert!(preview.contains("+ 2     let a = 42;"), "{preview}");
+    }
+
+    #[test]
+    fn a_preview_says_when_the_snippet_is_gone() {
+        let preview = replacement_preview(FILE, "let a = 7;", "let a = 9;", false);
+
+        assert!(preview.contains("not in the file as it is now"), "{preview}");
+        assert!(!preview.contains("line "), "{preview}");
+    }
+
+    #[test]
+    fn a_preview_counts_the_other_places_the_snippet_matches() {
+        let preview = replacement_preview("x();\nx();\n", "x();", "y();", true);
+
+        assert!(
+            preview.contains("2 places match; every one is replaced"),
+            "{preview}"
+        );
+    }
+
+    #[test]
+    fn a_long_snippet_is_capped_on_both_sides() {
+        let old = (1..=20).map(|n| format!("old {n}\n")).collect::<String>();
+        let new = (1..=20).map(|n| format!("new {n}\n")).collect::<String>();
+
+        let preview = replacement_preview(&old, &old, &new, false);
+
+        assert!(preview.contains("- … 8 more line(s)"), "{preview}");
+        assert!(preview.contains("+ … 8 more line(s)"), "{preview}");
+        assert!(!preview.contains("old 20"), "{preview}");
+    }
+
+    #[test]
+    fn a_rewrite_names_the_first_line_that_differs() {
+        let preview = rewrite_preview(Some("one\ntwo\nthree\n"), "one\nTWO\nthree\n");
+
+        assert!(preview.contains("rewrites 3 line(s) as 3"), "{preview}");
+        assert!(preview.contains("first change at line 2"), "{preview}");
+        assert!(preview.contains("- 2 two"), "{preview}");
+        assert!(preview.contains("+ 2 TWO"), "{preview}");
+    }
+
+    #[test]
+    fn a_new_file_preview_counts_its_lines() {
+        assert_eq!(
+            rewrite_preview(None, "a\nb\n"),
+            "creates a new file with 2 line(s)"
+        );
+    }
+
+    #[test]
+    fn several_replacements_are_numbered_in_order() {
+        let olds = vec!["    let a = 1;".to_owned(), "    let b = 2;".to_owned()];
+        let news = vec!["    let a = 10;".to_owned(), "    let b = 20;".to_owned()];
+
+        let preview = replacements_preview(FILE, &olds, &news, false);
+
+        assert!(preview.contains("edit 1 of 2:"), "{preview}");
+        assert!(preview.contains("edit 2 of 2:"), "{preview}");
+        assert!(preview.contains("- 3     let b = 2;"), "{preview}");
     }
 }

@@ -1,5 +1,5 @@
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -306,6 +306,17 @@ pub trait Tool: Send + Sync {
     fn schema(&self) -> ToolSchema;
 
     fn permission_requests(&self, args: &ToolArgs) -> Result<Vec<PermissionRequest>, ToolError>;
+
+    /// What this call would change, shown in the confirmation prompt.
+    ///
+    /// The dispatcher resolves the target path first and calls this only when
+    /// the gate wants the user to decide, so a preview that reads the file
+    /// costs nothing on the path a write usually takes. A tool that cannot
+    /// say anything useful leaves it out; the prompt then names the path
+    /// alone, as it always did.
+    fn change_preview(&self, _args: &ToolArgs, _path: &Path) -> Option<String> {
+        None
+    }
 
     /// May overlap with other calls in the same round even though it is not
     /// read-only. The dispatcher uses this for batching; risk stays as

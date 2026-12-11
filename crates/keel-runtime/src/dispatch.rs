@@ -554,6 +554,17 @@ impl ToolDispatcher {
                         )));
                     };
 
+                    // The card asks "allow this?", so it shows what the call
+                    // would change, not only which path it touches. The tool
+                    // reads the file here and nowhere else: on the path an
+                    // allowed write takes, nothing is read twice.
+                    if request.detail.is_none() {
+                        if let Some(path) = request.path.as_deref() {
+                            if let Some(preview) = tool.change_preview(args, path) {
+                                request.detail = Some(preview);
+                            }
+                        }
+                    }
                     let prompt = permission_prompt(tool_name, &request, &reason);
                     let interaction = InteractionRequest::new(
                         turn_id,

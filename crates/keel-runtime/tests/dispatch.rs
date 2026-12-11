@@ -3,13 +3,14 @@ mod common;
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
 use keel_core::{
     AccessKind, ArgValue, CancelToken, ErrorCode, Event, GrantScope, InteractionPolicy,
-    InteractionResponse, ParamSpec, PermissionLevel, PermissionRequest, RiskLevel, Tool, ToolArgs,
+    InteractionPort, InteractionRequest, InteractionResponse, ParamSpec, PermissionLevel,
+    PermissionRequest, RiskLevel, Tool, ToolArgs,
     ToolCallId, ToolCallRequest, ToolCtx, ToolError, ToolResult, ToolSchema, TurnId,
 };
 use keel_runtime::{
@@ -213,6 +214,104 @@ async fn a_symlink_cannot_write_outside_the_workspace() {
         Some(ErrorCode::PermissionDenied)
     );
     assert_eq!(std::fs::read_to_string(outside.path()).unwrap(), "original");
+}
+
+/// A tool that asks for a write outside the workspace and can say what it
+/// would change, the shape `edit_file` has.
+struct PreviewTool {
+    path: PathBuf,
+}
+
+#[async_trait]
+impl Tool for PreviewTool {
+    fn schema(&self) -> ToolSchema {
+        ToolSchema {
+            name: "preview".to_owned(),
+            description: "writes outside the workspace".to_owned(),
+            risk: RiskLevel::Mutating,
+            params: Vec::<ParamSpec>::new(),
+        }
+    }
+
+    fn permission_requests(&self, _args: &ToolArgs) -> Result<Vec<PermissionRequest>, ToolError> {
+        Ok(vec![PermissionRequest {
+            tool: "preview".to_owned(),
+            access: AccessKind::Write,
+            path: Some(self.path.clone()),
+            detail: None,
+        }])
+    }
+
+    fn change_preview(&self, _args: &ToolArgs, _path: &Path) -> Option<String> {
+        Some("line 2:\n- 2 old\n+ 2 new".to_owned())
+    }
+
+    async fn call(&self, _args: ToolArgs, ctx: &ToolCtx) -> ToolResult {
+        ToolResult::success(ctx.call_id, "preview", "ok")
+    }
+}
+
+/// Records the prompt of every question it is asked.
+struct RecordingPort {
+    prompts: Mutex<Vec<String>>,
+}
+
+#[async_trait]
+impl InteractionPort for RecordingPort {
+    async fn request(
+        &self,
+        request: InteractionRequest,
+        _cancel: &CancelToken,
+    ) -> InteractionResponse {
+        self.prompts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(request.prompt.clone());
+        InteractionResponse::Approved {
+            scope: GrantScope::Once,
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_confirmation_shows_what_the_call_would_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let registry = registry(vec![Arc::new(PreviewTool {
+        path: dir.path().join("..").join("outside.txt"),
+    })]);
+    let (dispatcher, events) = dispatcher(
+        registry,
+        dir.path(),
+        Duration::from_secs(1),
+        PermissionLevel::WorkspaceAuto,
+    );
+    let port = Arc::new(RecordingPort {
+        prompts: Mutex::new(Vec::new()),
+    });
+    let broker = Arc::new(InteractionBroker::new(
+        port.clone(),
+        InteractionPolicy::default(),
+        events,
+    ));
+    let dispatcher = dispatcher.with_interactions(broker);
+
+    dispatcher
+        .dispatch(
+            TurnId::new(1),
+            vec![call(1, "preview", ToolArgs::new())],
+            &visible(&["preview"]),
+            &CancelToken::new(),
+        )
+        .await;
+
+    let prompts = port
+        .prompts
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clone();
+    assert_eq!(prompts.len(), 1, "one card is drawn");
+    assert!(prompts[0].contains("- 2 old"), "{}", prompts[0]);
+    assert!(prompts[0].contains("+ 2 new"), "{}", prompts[0]);
 }
 
 fn registry(tools: Vec<Arc<dyn Tool>>) -> Arc<ToolRegistry> {
