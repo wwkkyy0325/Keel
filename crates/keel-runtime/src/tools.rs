@@ -2165,7 +2165,9 @@ impl Tool for EditFileTool {
             description: "Replace an exact snippet in a UTF-8 text file. The match is literal; \
                           by default the snippet must occur exactly once. Set replace_all to \
                           replace every occurrence. If the file already contains the target \
-                          text, the call succeeds and writes nothing."
+                          text, the call succeeds and writes nothing. The result names the line \
+                          every replacement landed on, so a replacement that went to the wrong \
+                          region of a long file is visible instead of silent."
                 .to_owned(),
             risk: RiskLevel::Mutating,
             params: vec![
@@ -2257,8 +2259,8 @@ impl Tool for EditFileTool {
             }
         }
 
-        let (edited, replaced, normalized) = match apply_edit(&content, old, new, replace_all) {
-            Ok(result) => result,
+        let applied = match apply_edit(&content, old, new, replace_all) {
+            Ok(applied) => applied,
             Err(EditError::Empty) => {
                 return ToolResult::failure(
                     ctx.call_id,
@@ -2280,7 +2282,11 @@ impl Tool for EditFileTool {
                 return ToolResult::failure(
                     ctx.call_id,
                     "edit_file",
-                    ToolError::not_found(format!("snippet not found in `{}`", resolved.display())),
+                    ToolError::not_found(format!(
+                        "snippet not found in `{}`{}",
+                        resolved.display(),
+                        near_miss(&content, old)
+                    )),
                 )
             }
             Err(EditError::Ambiguous(count)) => {
@@ -2294,6 +2300,13 @@ impl Tool for EditFileTool {
                 )
             }
         };
+
+        let Applied {
+            text: edited,
+            replacements: replaced,
+            normalized,
+            lines,
+        } = applied;
 
         let entry = match self.trash.backup(&resolved).await {
             Ok(entry) => entry,
@@ -2313,8 +2326,10 @@ impl Tool for EditFileTool {
                     ctx.call_id,
                     "edit_file",
                     format!(
-                        "edited {}: {replaced} replacement(s){note} (previous version in trash as {})",
+                        "edited {}: {replaced} replacement(s){}{note} (previous version in trash \
+                         as {})",
                         resolved.display(),
+                        at_lines(&lines),
                         entry.id
                     ),
                 )
@@ -2333,15 +2348,25 @@ enum EditError {
     Ambiguous(usize),
 }
 
+/// One replacement applied to a file, with the lines it landed on.
+struct Applied {
+    text: String,
+    replacements: usize,
+    normalized: bool,
+    /// 1-based start line of every replacement, in the text that was replaced.
+    lines: Vec<usize>,
+}
+
 /// Applies one literal replacement to `content`. Exact match wins; a
 /// line-ending-normalized match is the fallback. Returns the new content, the
-/// number of replacements and whether the fallback was used.
+/// number of replacements, whether the fallback was used, and the lines the
+/// replacements start on.
 fn apply_edit(
     content: &str,
     old: &str,
     new: &str,
     replace_all: bool,
-) -> Result<(String, usize, bool), EditError> {
+) -> Result<Applied, EditError> {
     if old.is_empty() {
         return Err(EditError::Empty);
     }
@@ -2351,20 +2376,26 @@ fn apply_edit(
         "\n"
     };
     let mut needle = std::borrow::Cow::Borrowed(old);
-    let mut matches = content.match_indices(needle.as_ref()).count();
+    let mut offsets: Vec<usize> = content
+        .match_indices(needle.as_ref())
+        .map(|(at, _)| at)
+        .collect();
     let mut normalized = false;
-    if matches == 0 {
+    if offsets.is_empty() {
         let candidate = with_line_ending(old, eol);
         if candidate != old {
-            let count = content.match_indices(&candidate).count();
-            if count > 0 {
+            let fallback: Vec<usize> = content
+                .match_indices(&candidate)
+                .map(|(at, _)| at)
+                .collect();
+            if !fallback.is_empty() {
                 needle = std::borrow::Cow::Owned(candidate);
-                matches = count;
+                offsets = fallback;
                 normalized = true;
             }
         }
     }
-    if matches == 0 {
+    if offsets.is_empty() {
         return Err(EditError::Missing);
     }
     // A snippet that is present and whose replacement is itself is a no-op,
@@ -2374,15 +2405,94 @@ fn apply_edit(
     if needle.as_ref() == replacement {
         return Err(EditError::Unchanged);
     }
-    if matches > 1 && !replace_all {
-        return Err(EditError::Ambiguous(matches));
+    if offsets.len() > 1 && !replace_all {
+        return Err(EditError::Ambiguous(offsets.len()));
     }
+    let taken = if replace_all { offsets.len() } else { 1 };
+    let lines = offsets
+        .iter()
+        .take(taken)
+        .map(|at| line_of(content, *at))
+        .collect();
     let edited = if replace_all {
         content.replace(needle.as_ref(), &replacement)
     } else {
         content.replacen(needle.as_ref(), &replacement, 1)
     };
-    Ok((edited, if replace_all { matches } else { 1 }, normalized))
+    Ok(Applied {
+        text: edited,
+        replacements: taken,
+        normalized,
+        lines,
+    })
+}
+
+/// The 1-based line number of a byte offset in `content`.
+fn line_of(content: &str, offset: usize) -> usize {
+    content[..offset].matches('\n').count() + 1
+}
+
+/// Names the lines a set of replacements landed on: ` at line 12`,
+/// ` at lines 12, 40`, or nothing when nothing was replaced.
+///
+/// A result that says only how many replacements happened cannot be checked
+/// against where they were meant to go; a line number can (ADR 0090).
+fn at_lines(lines: &[usize]) -> String {
+    match lines.len() {
+        0 => String::new(),
+        1 => format!(" at line {}", lines[0]),
+        _ => format!(" at lines {}", joined_names(lines)),
+    }
+}
+
+/// Joins names for a result line. A `replace_all` over forty places is one
+/// fact, not forty, so the list is capped.
+fn joined_names<T: ToString>(names: &[T]) -> String {
+    const SHOWN: usize = 6;
+    let mut text = names
+        .iter()
+        .take(SHOWN)
+        .map(|name| name.to_string())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if names.len() > SHOWN {
+        text.push_str(&format!(" and {} more", names.len() - SHOWN));
+    }
+    text
+}
+
+/// Points at the line where a snippet that did not match would have gone.
+///
+/// A model whose snippet stops matching shortens it, and a shorter snippet
+/// matches a different place: that is how an edit lands in the wrong region of
+/// a long file with nobody noticing. Naming the line whose text starts the
+/// snippet gives the model something to re-read instead of something to guess
+/// at (ADR 0090).
+fn near_miss(content: &str, old: &str) -> String {
+    let first = match old.lines().find(|line| !line.trim().is_empty()) {
+        Some(line) => line.trim(),
+        None => return String::new(),
+    };
+    // A short opener (`}`, `foo(`) starts half the file and would be noise.
+    if first.chars().count() < 6 {
+        return String::new();
+    }
+    let mut hits: Vec<usize> = Vec::new();
+    for (index, line) in content.lines().enumerate() {
+        if line.trim_start().starts_with(first) {
+            hits.push(index + 1);
+            if hits.len() == 4 {
+                break;
+            }
+        }
+    }
+    if hits.is_empty() {
+        return String::new();
+    }
+    format!(
+        "; its first line matches{} — read that range and retry with the text as it is there",
+        at_lines(&hits)
+    )
 }
 
 /// Reads an editable UTF-8 file, refusing a missing path, a non-file, a file
@@ -2470,7 +2580,7 @@ impl Tool for MultiEditTool {
             name: "multi_edit".to_owned(),
             description: "Apply several exact replacements to one UTF-8 file atomically. `old` \
                           and `new` are parallel lists; every edit is validated before the single \
-                          write."
+                          write. The result names the line every replacement landed on."
                 .to_owned(),
             risk: RiskLevel::Mutating,
             params: vec![
@@ -2595,13 +2705,15 @@ impl Tool for MultiEditTool {
         let mut edited = content;
         let mut replaced = 0usize;
         let mut normalized = false;
+        let mut lines: Vec<usize> = Vec::new();
         for (index, (old, new)) in olds.iter().zip(news.iter()).enumerate() {
             let position = index + 1;
             match apply_edit(&edited, old, new, replace_all) {
-                Ok((next, count, fell_back)) => {
-                    edited = next;
-                    replaced = replaced.saturating_add(count);
-                    normalized |= fell_back;
+                Ok(applied) => {
+                    edited = applied.text;
+                    replaced = replaced.saturating_add(applied.replacements);
+                    normalized |= applied.normalized;
+                    lines.extend(applied.lines);
                 }
                 Err(EditError::Empty) => {
                     return ToolResult::failure(
@@ -2618,8 +2730,9 @@ impl Tool for MultiEditTool {
                         ctx.call_id,
                         "multi_edit",
                         ToolError::not_found(format!(
-                            "edit {position}: snippet not found in `{}`",
-                            resolved.display()
+                            "edit {position}: snippet not found in `{}`{}",
+                            resolved.display(),
+                            near_miss(&edited, old)
                         )),
                     )
                 }
@@ -2666,10 +2779,11 @@ impl Tool for MultiEditTool {
                     ctx.call_id,
                     "multi_edit",
                     format!(
-                        "edited {}: {replaced} replacement(s) across {} edit(s){note} \
+                        "edited {}: {replaced} replacement(s) across {} edit(s){}{note} \
                          (previous version in trash as {})",
                         resolved.display(),
                         olds.len(),
+                        at_lines(&lines),
                         entry.id
                     ),
                 )
@@ -2709,7 +2823,7 @@ impl Tool for ApplyEditsTool {
             description: "Apply exact replacements across one or more files atomically. `paths`, \
                           `old` and `new` are parallel lists; edit i replaces `old[i]` with \
                           `new[i]` in `paths[i]`. Every edit is validated before any file is \
-                          written."
+                          written. The result names the file and line every replacement landed on."
                 .to_owned(),
             risk: RiskLevel::Mutating,
             params: vec![
@@ -2855,14 +2969,20 @@ impl Tool for ApplyEditsTool {
         let mut edited = originals.clone();
         let mut replaced = 0usize;
         let mut normalized = false;
+        let mut landed: Vec<String> = Vec::new();
         for index in 0..resolved.len() {
             let path = &resolved[index];
             let content = edited.get_mut(path).expect("the file was read");
             match apply_edit(content, &olds[index], &news[index], replace_all) {
-                Ok((next, count, fell_back)) => {
-                    *content = next;
-                    replaced = replaced.saturating_add(count);
-                    normalized |= fell_back;
+                Ok(applied) => {
+                    let name = path
+                        .file_name()
+                        .map(|name| name.to_string_lossy().into_owned())
+                        .unwrap_or_else(|| path.display().to_string());
+                    *content = applied.text;
+                    replaced = replaced.saturating_add(applied.replacements);
+                    normalized |= applied.normalized;
+                    landed.extend(applied.lines.iter().map(|line| format!("{name}:{line}")));
                 }
                 Err(EditError::Empty) => {
                     return ToolResult::failure(
@@ -2880,9 +3000,10 @@ impl Tool for ApplyEditsTool {
                         ctx.call_id,
                         "apply_edits",
                         ToolError::not_found(format!(
-                            "edit {}: snippet not found in `{}`",
+                            "edit {}: snippet not found in `{}`{}",
                             index + 1,
-                            path.display()
+                            path.display(),
+                            near_miss(content, &olds[index])
                         )),
                     )
                 }
@@ -2934,11 +3055,16 @@ impl Tool for ApplyEditsTool {
         } else {
             ""
         };
+        let at = if landed.is_empty() {
+            String::new()
+        } else {
+            format!(" at {}", joined_names(&landed))
+        };
         ToolResult::success(
             ctx.call_id,
             "apply_edits",
             format!(
-                "edited {} file(s): {replaced} replacement(s) across {} edit(s){note}",
+                "edited {} file(s): {replaced} replacement(s) across {} edit(s){at}{note}",
                 changed.len(),
                 resolved.len()
             ),
@@ -3997,6 +4123,154 @@ mod file_tool_tests {
             error.message
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\ntwo\n");
+    }
+
+    /// Drydock's `src/render.ts` held two layers in one 2,800-line file: the
+    /// personal page (`HOME`) and the Keel product page (`PRODUCT`). The user
+    /// asked for a change to one and got it in the other, twice (turns 42 and
+    /// 57), and the result said only "1 replacement(s)" both times.
+    ///
+    /// The two snippets here are unique but alike, so the only thing that tells
+    /// the layers apart is the line the replacement landed on.
+    #[tokio::test]
+    async fn an_edit_says_which_line_it_landed_on() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("render.ts");
+        std::fs::write(
+            &path,
+            "const HOME = `\n  .kzhero{opacity:.9}\n  .kzline{color:#eee}\n`\n\n\
+             const PRODUCT = `\n  .kzhero{opacity:.9}\n  .kzline{color:#fff}\n`\n",
+        )
+        .unwrap();
+        let tool = EditFileTool::new(trash(dir.path()));
+
+        let personal = tool
+            .call(
+                args(&[
+                    ("path", "render.ts"),
+                    ("old", "  .kzhero{opacity:.9}\n  .kzline{color:#eee}"),
+                    ("new", "  .kzhero{opacity:.5}\n  .kzline{color:#eee}"),
+                ]),
+                &ctx(dir.path()),
+            )
+            .await;
+        assert!(content(&personal).contains("at line 2"), "{}", content(&personal));
+
+        let product = tool
+            .call(
+                args(&[
+                    ("path", "render.ts"),
+                    ("old", "  .kzhero{opacity:.9}\n  .kzline{color:#fff}"),
+                    ("new", "  .kzhero{opacity:.3}\n  .kzline{color:#fff}"),
+                ]),
+                &ctx(dir.path()),
+            )
+            .await;
+        assert!(content(&product).contains("at line 7"), "{}", content(&product));
+
+        // The two results differ only by that number, and the file shows the
+        // two changes stayed in their own layers.
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "const HOME = `\n  .kzhero{opacity:.5}\n  .kzline{color:#eee}\n`\n\n\
+             const PRODUCT = `\n  .kzhero{opacity:.3}\n  .kzline{color:#fff}\n`\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn replace_all_names_every_line_it_touched() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "a\nx\nx\nx\n").unwrap();
+        let tool = EditFileTool::new(trash(dir.path()));
+
+        let mut call = args(&[("path", "notes.txt"), ("old", "x"), ("new", "y")]);
+        call.insert("replace_all", ArgValue::Boolean(true));
+        let result = tool.call(call, &ctx(dir.path())).await;
+
+        assert!(
+            content(&result).contains("3 replacement(s) at lines 2, 3, 4"),
+            "{}",
+            content(&result)
+        );
+    }
+
+    /// The snippet stops matching because the file moved under it. Naming the
+    /// line its first line still starts is what stops the model from shortening
+    /// the snippet until it matches somewhere else.
+    #[tokio::test]
+    async fn a_missing_snippet_names_the_line_its_first_line_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "const a = 1\n\nconst b = 3\nconst c = 4\n").unwrap();
+        let tool = EditFileTool::new(trash(dir.path()));
+
+        let result = tool
+            .call(
+                args(&[
+                    ("path", "notes.txt"),
+                    ("old", "const b = 3\nconst c = 5"),
+                    ("new", "const b = 5"),
+                ]),
+                &ctx(dir.path()),
+            )
+            .await;
+
+        let error = result.error().expect("a missing snippet is a failure");
+        assert_eq!(error.code, keel_core::ErrorCode::NotFound);
+        assert!(
+            error.message.contains("snippet not found")
+                && error.message.contains("its first line matches at line 3"),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "const a = 1\n\nconst b = 3\nconst c = 4\n"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_short_opener_earns_no_hint() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "{\n}\n}\n  x\n").unwrap();
+        let tool = EditFileTool::new(trash(dir.path()));
+
+        let result = tool
+            .call(
+                args(&[("path", "notes.txt"), ("old", "}\n  y"), ("new", "ok")]),
+                &ctx(dir.path()),
+            )
+            .await;
+
+        let error = result.error().expect("a missing snippet is a failure");
+        assert!(
+            !error.message.contains("its first line matches"),
+            "{}",
+            error.message
+        );
+    }
+
+    #[tokio::test]
+    async fn multi_edit_names_the_line_of_every_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        std::fs::write(&path, "one\ntwo\nthree\n").unwrap();
+        let tool = MultiEditTool::new(trash(dir.path()));
+
+        let result = tool
+            .call(
+                list_args("notes.txt", &["one", "three"], &["ONE", "THREE"]),
+                &ctx(dir.path()),
+            )
+            .await;
+
+        assert!(
+            content(&result).contains("2 replacement(s) across 2 edit(s) at lines 1, 3"),
+            "{}",
+            content(&result)
+        );
     }
 
     #[tokio::test]
