@@ -175,10 +175,7 @@ mod tests {
         answer.append_body("  ");
         answer.append_body("the sources agree");
 
-        assert_eq!(
-            answer.body,
-            "checking the two sources\n\nthe sources agree"
-        );
+        assert_eq!(answer.body, "checking the two sources\n\nthe sources agree");
         assert_eq!(answer.revision, 2, "a whitespace-only round adds nothing");
         assert!(!answer.missing);
     }

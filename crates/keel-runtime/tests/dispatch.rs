@@ -10,8 +10,8 @@ use async_trait::async_trait;
 use keel_core::{
     AccessKind, ArgValue, CancelToken, ErrorCode, Event, GrantScope, InteractionPolicy,
     InteractionPort, InteractionRequest, InteractionResponse, ParamSpec, PermissionLevel,
-    PermissionRequest, RiskLevel, Tool, ToolArgs,
-    ToolCallId, ToolCallRequest, ToolCtx, ToolError, ToolResult, ToolSchema, TurnId,
+    PermissionRequest, RiskLevel, Tool, ToolArgs, ToolCallId, ToolCallRequest, ToolCtx, ToolError,
+    ToolResult, ToolSchema, TurnId,
 };
 use keel_runtime::{
     EchoTool, EventLog, InteractionBroker, LocalTrashStore, PermissionEngine, ReadFileTool,

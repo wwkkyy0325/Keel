@@ -2524,7 +2524,11 @@ fn replacement_preview(content: &str, old: &str, new: &str, replace_all: bool) -
     let needle = if content.contains(old) {
         old.to_owned()
     } else {
-        let eol = if content.contains("\r\n") { "\r\n" } else { "\n" };
+        let eol = if content.contains("\r\n") {
+            "\r\n"
+        } else {
+            "\n"
+        };
         with_line_ending(old, eol)
     };
     let Some(at) = content.find(&needle) else {
@@ -4361,7 +4365,11 @@ mod file_tool_tests {
                 &ctx(dir.path()),
             )
             .await;
-        assert!(content(&personal).contains("at line 2"), "{}", content(&personal));
+        assert!(
+            content(&personal).contains("at line 2"),
+            "{}",
+            content(&personal)
+        );
 
         let product = tool
             .call(
@@ -4373,7 +4381,11 @@ mod file_tool_tests {
                 &ctx(dir.path()),
             )
             .await;
-        assert!(content(&product).contains("at line 7"), "{}", content(&product));
+        assert!(
+            content(&product).contains("at line 7"),
+            "{}",
+            content(&product)
+        );
 
         // The two results differ only by that number, and the file shows the
         // two changes stayed in their own layers.
@@ -4767,7 +4779,10 @@ mod preview_tests {
     fn a_preview_says_when_the_snippet_is_gone() {
         let preview = replacement_preview(FILE, "let a = 7;", "let a = 9;", false);
 
-        assert!(preview.contains("not in the file as it is now"), "{preview}");
+        assert!(
+            preview.contains("not in the file as it is now"),
+            "{preview}"
+        );
         assert!(!preview.contains("line "), "{preview}");
     }
 
