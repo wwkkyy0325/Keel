@@ -1429,6 +1429,10 @@ async fn every_round_of_the_turn_is_the_answer() {
     assert_eq!(outcome.answer.body, "let me check\n\nthe result");
     assert_eq!(outcome.answer.revision, 2);
     assert!(outcome.text.contains("let me check"));
+    // The round before the tool call is commentary; the reply is the round
+    // that finished the turn (ADR 0091).
+    assert_eq!(outcome.answer.reply(), "the result");
+    assert_eq!(outcome.answer.commentary(), vec!["let me check".to_owned()]);
 }
 
 #[tokio::test]

@@ -84,6 +84,14 @@ project pins a version and updates deliberately; see `docs/kernel-contract.md`.
   what their tools returned. `Answer::append_body` joins the rounds in the
   order the model wrote them, a blank line between; `set_body` stays for the
   wrap-up and cancelled fallbacks, which write one whole body.
+- A round that went on to call a tool is kept apart from the answer (ADR 0091).
+  `Answer` now holds the rounds themselves (`AnswerRound { text, tools }`), so
+  `reply()` gives the prose and `commentary()` the announcements a tool call
+  interrupted. 0089 joined everything, and a turn whose six pre-tool rounds
+  were one line each — `Now the three call sites:` and five more — stored all
+  seven as the answer, so the reader's first screen was coordination text. A
+  host shows the commentary beside the tool rows it interrupted; `body` still
+  holds every round, so no reader loses one.
 
 ### Evidence
 

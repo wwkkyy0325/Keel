@@ -1621,8 +1621,11 @@ impl<M: ModelProvider> TurnDriver<M> {
             // round that goes on to call a tool reported what it had found
             // before that call; keeping only the final round threw those
             // findings away, and a turn that ended on a tool call kept no
-            // answer at all (ADR 0089).
-            stats.answer.append_body(&round_text);
+            // answer at all (ADR 0089). The flag tells a host which rounds
+            // were written on the way to more work, so it can show those
+            // beside the tool rows instead of in front of the answer
+            // (ADR 0091).
+            stats.answer.append_round(&round_text, !calls.is_empty());
 
             // Tools were disabled for the final call. If the model asked for
             // one anyway, ignore it and keep any text it produced.
